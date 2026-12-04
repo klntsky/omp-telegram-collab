@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { readFile } from 'node:fs/promises';
+import { readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { z } from 'zod';
 import type { TopicSession } from '../../../shared/contracts.js';
@@ -24,9 +24,25 @@ export async function closeForConfirmation(app: CollaborationTest, session: Topi
 }
 
 export async function requestCleanupConfirmation(app: CollaborationTest, session: TopicSession, offer: TelegramPanel) {
+  const target = await app.runtime.inspectWorktree(app.store.getSession(session.id)!);
+  assert.ok(target);
+  await writeFile(join(target.path, 'uncommitted-evidence'), 'retain uncommitted changes\n');
+  const errorsBefore = (await applicationErrors(app)).length;
   const start = app.apiCalls.length;
   await clickPanel(app, offer, 0);
-  return waitForPanel(app, 'worktree-cleanup', 'wtcleanup:c:', start, session.threadId);
+  const approval = await waitForPanel(app, 'worktree-cleanup', 'wtcleanup:f:', start, session.threadId);
+  const refusal = z.object({
+    message: z.string().regex(/contains modified or untracked files/),
+    cause: z.object({ code: z.literal(128) }),
+  });
+  await app.waitForCondition(async () =>
+    (await applicationErrors(app)).slice(errorsBefore).some(error => refusal.safeParse(error).success));
+  assert.ok(app.apiCalls.slice(start).some(call => {
+    const payload = z.object({ message_id: z.literal(approval.messageId), text: z.string() }).safeParse(call.payload);
+    return payload.success && /contains modified or untracked files/.test(payload.data.text);
+  }));
+  assert.equal(await readFile(join(target.path, 'uncommitted-evidence'), 'utf8'), 'retain uncommitted changes\n');
+  return approval;
 }
 
 export async function applicationErrors(app: CollaborationTest): Promise<unknown[]> {
