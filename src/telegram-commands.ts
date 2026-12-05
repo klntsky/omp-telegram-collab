@@ -84,10 +84,12 @@ export function parseTelegramCommand(
       const argument = tokens.length > 1 ? text.slice(tokens[1]!.start, tokens.at(-1)!.end) : '';
       switch (request.name) {
         case 'Inspection':
-        case 'Configuration':
         case 'Lifecycle':
         case 'Guidance':
           if (tokens.length > 1) throw new SyntaxError(`Usage: /${root.action}`);
+          break;
+        case 'Configuration':
+          if (root.action !== 'settings' && tokens.length > 1) throw new SyntaxError(`Usage: /${root.action}`);
           break;
         case 'Start':
         case 'OptionalArgument':

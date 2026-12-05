@@ -130,7 +130,7 @@ export type SettingsKey =
   | 'worktrees'
   | 'folders'
   | 'typing';
-export type SettingsPage = 'root' | 'skills' | 'presets' | 'capacity' | 'typing' | 'folders';
+export type SettingsPage = 'root' | 'skills' | 'presets' | 'capacity' | 'typing' | 'folders' | 'folderCommands';
 export type SettingsAction =
   | { kind: 'page'; page: SettingsPage; offset?: number }
   | {
@@ -140,7 +140,7 @@ export type SettingsAction =
     }
   | { kind: 'default'; field: 'default_new_topic_skills' | 'default_model_preset'; value?: string }
   | { kind: 'typing'; field: 'typing_indicators'; value: TypingMode }
-  | { kind: 'folders'; remove?: number; clear?: boolean; input?: 'append' | 'replace' }
+  | { kind: 'folders'; remove?: number; clear?: boolean; input?: 'append' | 'replace' | 'remove' }
   | { kind: 'close' };
 export interface SettingsPanel {
   token: string;
@@ -154,7 +154,7 @@ export interface SettingsPanel {
   choices: SettingsAction[];
   capacityInput?: boolean;
   changes: Map<SettingsKey, {label: string; before: string; after: string}>;
-  folderInput?: 'append' | 'replace';
+  folderInput?: 'append' | 'replace' | 'remove';
   folderInputEnded?: boolean;
 }
 export type PresetAction = {kind: 'select'; name: string} | {kind: 'page'; offset: number} | {kind: 'default' | 'cancel'};

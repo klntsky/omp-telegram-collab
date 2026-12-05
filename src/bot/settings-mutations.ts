@@ -20,16 +20,19 @@ export interface SettingsMutationDependencies {
 
 export class SettingsMutations {
   constructor(private readonly deps: SettingsMutationDependencies) {}
-  async saveReply(ctx: Context, panel: SettingsPanel): Promise<void> {
+  async saveReply(ctx: Context, panel: SettingsPanel, folderText?: string): Promise<void> {
     if (panel.folderInput) {
-      const input = ctx.message && 'text' in ctx.message ? ctx.message.text?.trim() ?? '' : '';
+      const input = folderText ?? (ctx.message && 'text' in ctx.message ? ctx.message.text?.trim() ?? '' : '');
       const paths = [...new Set(input.split('\n').map(path => path.trim()).filter(Boolean))];
       if (!paths.length || paths.some(path => isAbsolute(path) || path.includes('\0'))) throw new Error('Reply with relative folder paths, one per line.');
       const config = await this.deps.panels.access(ctx,panel,true);
       const chat = findInstance(config,this.deps.id(),panel.chatId)!.instance.chats.find(chat => chat.botId === this.deps.id() && chat.chatId === panel.chatId)!;
       const before = (chat.folder_options ?? []).join('\n') || '(none)';
-      chat.folder_options = [...new Set([...(panel.folderInput === 'append' ? chat.folder_options ?? [] : []),...paths].map(path => normalize(path).replace(/\/+$/, '')))];
-      panel.changes.set('folders',{label:'Runtime folders',before:panel.changes.get('folders')?.before ?? before,after:chat.folder_options.join('\n')});
+      const normalized = paths.map(path => normalize(path).replace(/\/+$/, ''));
+      chat.folder_options = panel.folderInput === 'remove'
+        ? (chat.folder_options ?? []).filter(path => !normalized.includes(normalize(path).replace(/\/+$/, '')))
+        : [...new Set([...(panel.folderInput === 'append' ? chat.folder_options ?? [] : []), ...normalized])];
+      panel.changes.set('folders',{label:'Runtime folders',before:panel.changes.get('folders')?.before ?? before,after:chat.folder_options.join('\n') || '(none)'});
       writeConfig(config);
       Object.assign(findInstance(this.deps.config,this.deps.id(),panel.chatId)!.instance.chats.find(chat => chat.botId === this.deps.id() && chat.chatId === panel.chatId)!,chat);
       this.deps.panels.save(panel);

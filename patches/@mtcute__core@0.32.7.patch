@@ -1,0 +1,36 @@
+diff --git a/network/session-connection.cjs b/network/session-connection.cjs
+index 5e1a5583432749461dc6791ac090cc0cb03e16e7..8d85d6a7052915e49681dd970e44fbd33c7c49dc 100644
+--- a/network/session-connection.cjs
++++ b/network/session-connection.cjs
+@@ -1103,7 +1103,12 @@ class SessionConnection extends persistentConnection.PersistentConnection {
+       pending.resetAbortSignal = () => abortSignal.removeEventListener("abort", cancel);
+     }
+     this._enqueueRpc(pending, true);
+-    return pending.promise.promise;
++    // Completed RPCs must release their deadline and cancellation listener.
++    // https://github.com/mtcute/mtcute/blob/v0.32.7/packages/core/src/network/session-connection.ts (SessionConnection.sendRpc)
++    return pending.promise.promise.finally(() => {
++      if (pending.timeout) utils.timers.clearTimeout(pending.timeout);
++      pending.resetAbortSignal?.();
++    });
+   }
+   notifyNetworkChanged(online) {
+     this._online = online;
+diff --git a/network/session-connection.js b/network/session-connection.js
+index 191c174bca8240a6b8f224315762bf2309b71dc0..98935cb5d96a9e4c9604d8fb14ee7313e920277c 100644
+--- a/network/session-connection.js
++++ b/network/session-connection.js
+@@ -1096,7 +1096,12 @@ class SessionConnection extends PersistentConnection {
+       pending.resetAbortSignal = () => abortSignal.removeEventListener("abort", cancel);
+     }
+     this._enqueueRpc(pending, true);
+-    return pending.promise.promise;
++    // Completed RPCs must release their deadline and cancellation listener.
++    // https://github.com/mtcute/mtcute/blob/v0.32.7/packages/core/src/network/session-connection.ts (SessionConnection.sendRpc)
++    return pending.promise.promise.finally(() => {
++      if (pending.timeout) timers.clearTimeout(pending.timeout);
++      pending.resetAbortSignal?.();
++    });
+   }
+   notifyNetworkChanged(online) {
+     this._online = online;

@@ -56,6 +56,28 @@ export async function startFakeLlmProvider(options: {
   }
 
   async function respond(request: IncomingMessage, response: ServerResponse): Promise<void> {
+    if (request.headers.authorization !== `Bearer ${apiKey}`) {
+      throw new Error('Fake LLM protocol error: expected the fake-only bearer API key');
+    }
+    // Model discovery has no JSON body and must not consume a scripted completion.
+    if (request.method === 'GET' && request.url === '/v1/models') {
+      options.log('fake-llm-model-discovery', { method: request.method, path: request.url });
+      response.writeHead(200, { 'content-type': 'application/json' });
+      response.end(JSON.stringify({
+        object: 'list',
+        data: ['e2e-model', 'e2e-alternate'].map(id => ({ id, object: 'model', created: 0, owned_by: 'e2e' })),
+      }));
+      return;
+    }
+    // OMP probes optional backend-identification routes during discovery.
+    // A missing HTTP resource is expected; it is not a malformed completion.
+    // https://github.com/can1357/oh-my-pi/blob/main/packages/catalog/test/endpoint-detection.test.ts (serve)
+    if (request.method === 'GET') {
+      options.log('fake-llm-resource-missing', { method: request.method, path: request.url });
+      response.writeHead(404, { 'content-type': 'application/json' });
+      response.end(JSON.stringify({ error: { message: 'Not found', type: 'not_found' } }));
+      return;
+    }
     const chunks: Buffer[] = [];
     for await (const chunk of request) chunks.push(Buffer.from(chunk));
     const rawBody = Buffer.concat(chunks).toString('utf8');
@@ -78,9 +100,6 @@ export async function startFakeLlmProvider(options: {
     const payload = body as Record<string, unknown>;
     if (request.method !== 'POST' || request.url !== '/v1/chat/completions') {
       throw new Error(`Fake LLM protocol error: unexpected ${request.method} ${request.url}`);
-    }
-    if (request.headers.authorization !== `Bearer ${apiKey}`) {
-      throw new Error('Fake LLM protocol error: expected the fake-only bearer API key');
     }
     if (payload.stream !== true) {
       throw new Error('Fake LLM protocol error: stream must be true');

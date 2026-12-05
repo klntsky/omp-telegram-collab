@@ -37,7 +37,7 @@ To submit your own tasks, ask a group administrator to enable task proposals. An
 <b>${++section}. Group settings</b>
 
 <code>/settings</code>
-Change group defaults, prompt permissions, folders on the agent’s computer, and the limit on running agents.
+Open settings editor. Quick commands: folders (add | remove)
 Member task proposals are ${options.proposals ? 'enabled and require administrator approval' : 'disabled'}. Administrators can send tasks directly.` : ''}
 
 <b>${++section}. Stop work</b> · Inside a topic
@@ -106,7 +106,7 @@ export const groupCommands = [
   { command: 'worktree', description: 'Switch to a new git worktree' },
   { command: 'p', description: 'Give the agent a task' },
   { command: 'skills', description: 'Select or clear skills for your next prompt' },
-  { command: 'settings', description: 'Change settings' },
+  { command: 'settings', description: 'Open settings editor. Quick commands: folders (add | remove)' },
   { command: 'setup', description: 'Start using the bot in this group' },
   { command: 'list_admins', description: 'List current human group owner and administrators' },
   { command: 'attach', description: 'Continue an existing session here' },

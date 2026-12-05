@@ -53,7 +53,7 @@ Bot-generated Telegram messages display file and directory paths as inline code,
 | Create a topic manually | Register a session. OMP starts on the first instruction or Mini App visit, or immediately when automatic topic worktrees are enabled. |
 | `/p <prompt>` | Submit a prompt in either prompt mode. In General, create a topic like `/new`. |
 | `/skills` | Pick skills to mention in your next accepted prompt in this topic. `/skills clear` clears your pending selection. |
-| `/settings` | Open interactive forum settings, defaults, and the live session count limit. Requires the current supergroup owner or an administrator. |
+| `/settings` | Open settings editor. Quick commands: folders (add \| remove). `/settings folders add <folder>` adds a relative runtime folder; `/settings folders remove <folder>` removes it. Omit the folder to enter it by text reply. `/settings folders` offers Add and Remove buttons before requesting text input. Bare `/settings` opens the full editor. Requires the current supergroup owner or an administrator, rechecked before saving. |
 | `/agent` | Get the current topic's Mini App link when the Mini App is enabled. |
 | `/cli` | Get a copyable terminal join command for the current open session topic. Requires the current supergroup owner or an administrator. |
 | `/stop` | Interrupt the current agent turn without terminating OMP. Acknowledge only after OMP confirms interruption, with no immediate abort-request notification. |
