@@ -93,6 +93,9 @@ export async function forkTelegramTestSession(signal: AbortSignal, seedSessions?
           return prepared = { client, close() {
             return closing ??= (async () => {
               const errors: unknown[] = [];
+              // disconnect clears the auto-reloading config resource; destroy alone does not.
+              // https://github.com/mtcute/mtcute/blob/v0.32.7/packages/core/src/network/client.ts (MtClient.disconnect)
+              try { await client.disconnect(); } catch (error) { errors.push(error); }
               try { await client.destroy(); } catch (error) { errors.push(error); }
               for (const release of childLeases.values()) {
                 try { await release(); } catch (error) { errors.push(error); }
@@ -104,6 +107,7 @@ export async function forkTelegramTestSession(signal: AbortSignal, seedSessions?
         } catch (error) {
           const errors = [error];
           if (approved) { try { await persist(); } catch (retentionError) { errors.push(retentionError); } }
+          try { await client.disconnect(); } catch (cleanup) { errors.push(cleanup); }
           try { await client.destroy(); } catch (cleanup) { errors.push(cleanup); }
           for (const release of childLeases.values()) { try { await release(); } catch (cleanup) { errors.push(cleanup); } }
           throw errors.length === 1 ? error : combineTelegramErrors(...errors);
@@ -119,6 +123,7 @@ export async function forkTelegramTestSession(signal: AbortSignal, seedSessions?
         }
       } finally {
         const cleanupErrors: unknown[] = [];
+        try { await seed.disconnect(); } catch (error) { cleanupErrors.push(error); }
         try { await seed.destroy(); } catch (error) { cleanupErrors.push(error); }
         try { await releaseSeed(); } catch (error) { cleanupErrors.push(error); }
         if (cleanupErrors.length) throw combineTelegramErrors(...(originalFailure === undefined ? cleanupErrors : [originalFailure, ...cleanupErrors]));
