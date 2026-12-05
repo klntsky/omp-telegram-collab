@@ -84,6 +84,10 @@ export async function renderSettings(
         page: 'typing',
       });
       button('📁 Runtime folders', {kind:'page',page:'folders'});
+    } else if (page === 'folderCommands') {
+      text = 'Runtime folders\nChoose an action.';
+      button('Add folder', {kind:'folders',input:'append'});
+      button('Remove folder', {kind:'folders',input:'remove'});
     } else if (page === 'folders') {
       const folders = chat.folder_options ?? [];
       const sole = folders[0] ?? '.';

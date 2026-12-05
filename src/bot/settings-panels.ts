@@ -37,7 +37,7 @@ export class SettingsPanels {
     return renderSettings({id: this.deps.id, api: this.deps.api, runtime: this.deps.runtime,
       assignedId: this.deps.assignedId, save: panel => this.deps.panels.save(panel)}, panel, config, page, offset);
   }
-  async open(ctx: Context): Promise<void> {
+  async open(ctx: Context, argument = ''): Promise<void> {
     if (!(await this.deps.currentAdmin(ctx))) {
       await replyTo(ctx, contextDestination(ctx), 'Settings require a current group owner or administrator.');
       return;
@@ -47,8 +47,40 @@ export class SettingsPanels {
       destination: contextDestination(ctx), messageId: 0, instanceId: this.deps.assignedId(ctx.chat!.id),
       revision: 0, offset: 0, choices: [], changes: new Map(),
     };
+    const match = argument.trim().match(/^folders(?:\s+(add|remove)(?:\s+([\s\S]+))?)?$/);
+    if (argument.trim() && !match)
+      throw new Error('Use /settings folders add <folder> or /settings folders remove <folder>.');
+    if (match?.[1]) {
+      const input = match[1] === 'add' ? 'append' : 'remove';
+      if (match[2]?.trim()) {
+        panel.folderInput = input;
+        await this.mutations.saveReply(ctx, panel, match[2].trim());
+      } else {
+        await this.deps.panels.access(ctx, panel);
+        await this.requestFolderInput(ctx, panel, input);
+      }
+      return;
+    }
     const persisted = await this.deps.panels.access(ctx, panel);
-    await this.render(panel, persisted);
+    await this.render(panel, persisted, match ? 'folderCommands' : 'root');
+  }
+  private async requestFolderInput(ctx: Context, panel: SettingsPanel, input: NonNullable<SettingsPanel['folderInput']>): Promise<void> {
+    panel.folderInput = input;
+    panel.revision++;
+    panel.choices = [{kind:'page',page:'folders'}];
+    // Telegram retains force_reply only when sending a new message.
+    // https://github.com/tdlib/td/blob/master/td/telegram/ReplyMarkup.cpp (dup_reply_markup)
+    if (panel.messageId)
+      await this.deps.api.editMessageReplyMarkup(panel.chatId,panel.messageId,{reply_markup:{inline_keyboard:[]}});
+    const instructions = input === 'append' ? 'to add folders' : input === 'remove' ? 'to remove folders' : 'to replace all folders';
+    const prompt = await replyTo(ctx,panel.destination,
+      `Reply to this message with paths relative to the forum instance, one per line, ${instructions}.`,
+      {reply_markup:{force_reply:true,inline_keyboard:[[{text:'Cancel',callback_data:`settings:${panel.token}:${panel.revision}:0`}]]}});
+    // Retire only messages that previously accepted folder replies.
+    if (panel.folderInputEnded)
+      panel.retiredMessageIds = [...(panel.retiredMessageIds ?? []), panel.messageId];
+    panel.messageId = prompt.message_id;
+    this.deps.panels.save(panel);
   }
   async callback(ctx: Context, data: string): Promise<void> {
     const match = data.match(/^settings:([A-Za-z0-9_-]{22}):(\d+):(\d+)$/);
@@ -102,28 +134,13 @@ export class SettingsPanels {
       return;
     }
     if (action.kind === 'folders') {
-      const config = await this.deps.panels.access(ctx,panel,true);
       if (action.input) {
-        panel.folderInput = action.input;
-        panel.revision++;
-        panel.choices = [{kind:'page',page:'folders'}];
+        await this.deps.panels.access(ctx,panel);
         await ctx.answerCallbackQuery();
-        // Telegram cannot change force_reply on an existing keyboard, so entry needs a new message.
-        // https://core.telegram.org/bots/api/types/inlinekeyboardmarkup.md
-        // TDLib dup_reply_markup retains force_reply only for sends:
-        // https://github.com/tdlib/td/blob/master/td/telegram/ReplyMarkup.cpp
-        await this.deps.api.editMessageReplyMarkup(panel.chatId,panel.messageId,{reply_markup:{inline_keyboard:[]}});
-        const prompt = await replyTo(ctx,panel.destination,
-          action.input === 'append' ? 'Reply to this message with paths relative to the forum instance, one per line, to add folders.' : 'Reply to this message with paths relative to the forum instance, one per line, to replace all folders.',
-          {reply_markup:{force_reply:true,inline_keyboard:[[{text:'Cancel',callback_data:`settings:${panel.token}:${panel.revision}:0`}]]}});
-        // Keep former folder-entry replies inactive without claiming replies
-        // to ordinary settings messages that never accepted folder input.
-        if (panel.folderInputEnded)
-          panel.retiredMessageIds = [...(panel.retiredMessageIds ?? []), panel.messageId];
-        panel.messageId = prompt.message_id;
-        this.deps.panels.save(panel);
+        await this.requestFolderInput(ctx, panel, action.input);
         return;
       }
+      const config = await this.deps.panels.access(ctx,panel,true);
       const chat = findInstance(config,this.deps.id(),panel.chatId)!.instance.chats.find(chat => chat.botId === this.deps.id() && chat.chatId === panel.chatId)!;
       const before = (chat.folder_options ?? []).join('\n') || '(none)';
       chat.folder_options = action.clear ? [] : (chat.folder_options ?? []).filter((_,index) => index !== action.remove);

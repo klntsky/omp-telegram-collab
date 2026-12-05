@@ -7,6 +7,34 @@ import type { CollaborationTest } from '../helpers/collaboration-fixture.js';
 import { clickPanel, openPanel, replyText, waitForPanel } from '../helpers/telegram-actions.js';
 
 export function registerFolderSettings(getApp: () => CollaborationTest): void {
+  // Permanent: Command arguments, button selection, and native replies must converge on the
+  // same persisted folder configuration. Existing entry coverage starts only from the editor.
+  it('folder quick commands share direct and interactive mutations', async () => {
+    const app = getApp();
+    app.setFolderOptions(['baseline']);
+    const savedFolders = () => readConfig(app.config.configPath).instances
+      .find(instance => instance.id === 1)!.chats[0]!.folder_options;
+    for (const mode of ['direct', 'reply', 'buttons']) {
+      const folder = `${mode} folder & 😀`;
+      for (const operation of ['add', 'remove']) {
+        const start = app.apiCalls.length;
+        await app.sendAndWait(`/settings folders${mode === 'buttons' ? '' : ` ${operation}${mode === 'direct' ? ` ${folder}` : ''}`}`);
+        if (mode !== 'direct') {
+          let panel = await waitForPanel(app, '/settings', 'settings:', start);
+          if (mode === 'buttons') {
+            const inputStart = app.apiCalls.length;
+            await clickPanel(app, panel, operation === 'add' ? 0 : 1, false);
+            panel = await waitForPanel(app, '/settings', 'settings:', inputStart);
+          }
+          const [prompt] = await app.telegram.user.client.getMessages(app.telegram.forum.chat, [panel.messageId]);
+          assert.ok(prompt?.raw._ === 'message' && prompt.raw.replyMarkup?._ === 'replyInlineMarkup' && prompt.raw.replyMarkup.forceReply);
+          await replyText(app, panel.messageId, 1, folder);
+        }
+        assert.deepEqual(savedFolders(), operation === 'add' ? ['baseline', folder] : ['baseline']);
+      }
+    }
+  });
+
   // Permanent: Folder approval must bind a manually created, existing topic without starting
   // work or creating another topic; /new coverage does not exercise this enrollment boundary.
   it('manual topics choose their runtime folder in the same topic', async () => {

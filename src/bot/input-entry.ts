@@ -21,7 +21,7 @@ export interface InputEntryDependencies {
   folderCallback(ctx: Context, data: string): Promise<void>;
   worktreeCleanupCallback(ctx: Context, data: string): Promise<void>;
   readonly id: number;
-  openSettings(ctx: Context): Promise<void>;
+  openSettings(ctx: Context, argument?: string): Promise<void>;
   config: BotOptions['config'];
   store: BotOptions['store'];
   presetCallback(ctx: Context, data: string): Promise<void>;
@@ -206,7 +206,7 @@ export async function routeEntry(deps: InputEntryDependencies, ctx: Context, int
       return undefined;
     }
     if (command?.action === 'settings') {
-      await deps.openSettings(ctx);
+      await deps.openSettings(ctx, command.argument);
       return undefined;
     }
   return assigned;
