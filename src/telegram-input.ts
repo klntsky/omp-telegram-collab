@@ -113,11 +113,13 @@ export function classifyMessage(message: Message, content: TelegramContent, cont
   if (!message.from || message.from.is_bot) return {kind:'ignore'};
   let reply = message.reply_to_message;
   let selected = false;
+  let explicitPrompt = false;
   if (reply && !content.images.length && !content.documents?.length) {
     const parsed = content.text.startsWith('/') ? parseTelegramCommand(content.text,context.username,context.skillAliases) : undefined;
     const bot = {id:context.botId,username:context.username,mentioned:false};
     const addressedText = parsed ? undefined : messages.map(part => messageText(part,bot)).filter(Boolean).join('\n\n').trim();
     const barePrompt = parsed?.kind === 'prompt' && parsed.action === 'p' && !parsed.text && !parsed.extensions.length;
+    explicitPrompt = barePrompt;
     const bareMention = !context.question && !context.endedQuestion && bot.mentioned && !addressedText;
     if (barePrompt || bareMention) {
       // Select only Telegram's embedded message, never its author's authority or reply chain.
@@ -169,5 +171,5 @@ export function classifyMessage(message: Message, content: TelegramContent, cont
   if (!selected && !context.allMessagesArePrompts && !bot.mentioned) return {kind:'ignore'};
   text = text.trim();
   if (!text && !content.images.length && !content.documents?.length) return {kind:'ignore'};
-  return {kind:'session-prompt',content:bot.mentioned ? withContext(text) : {...content,text}};
+  return {kind:'session-prompt',content:bot.mentioned ? withContext(text) : {...content,text},...(explicitPrompt ? {explicitPrompt:true} : {})};
 }

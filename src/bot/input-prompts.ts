@@ -76,7 +76,6 @@ export async function routePrompts(deps: InputPromptsDependencies, ctx: MessageC
     if (intent.kind === 'new-task' || intent.kind === 'session-prompt') {
       if (detached && intent.kind !== 'new-task') return true;
       if (intent.kind === 'session-prompt' && destination.kind !== 'general' && !session) {
-        // Unmanaged topics remain ordinary conversations; only /p requests session guidance.
         if (intent.explicitPrompt)
           await replyTo(ctx, destination, 'No session in this topic. Use /new to create one.');
         return true;
