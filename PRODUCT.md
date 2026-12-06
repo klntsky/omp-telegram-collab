@@ -89,6 +89,8 @@ New-topic document tasks persist their Telegram file references, instructions, s
 
 General never becomes a session: accepted prompts there create separate session topics. `/new` always creates a new topic, including when invoked from an existing session topic. `/stop` and `/kill` work only in session topics and require current group membership. Neither starts an idle host. Both cancel pending initial tasks, startup retries, and capacity confirmations.
 
+In topics without a registered session, ordinary messages remain silent even when all messages are prompts. Only an explicit `/p` prompt receives guidance to create a session with `/new`. Managed session topics retain their configured prompt mode.
+
 The bot does not send welcome messages or interactive initial-task requests. `/new` and General `/p` without text, quoted text, photos, or documents do nothing. Include the task in the command or send an ordinary prompt when all-message mode is enabled.
 
 New session topics get a quietly pinned OPEN AGENT message before the initial prompt. Automatic worktree creation can start OMP before that message is pinned. The bot returns a topic link in the originating conversation when `/new` or `/attach` creates a topic. For `/new` or `/p` creating a topic, it forwards any replied-to message below the pin, then the original task message, without submitting the prompt twice. This includes replied-to media without text or captions.

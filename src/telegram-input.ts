@@ -11,7 +11,7 @@ export type InputIntent =
   | { kind: 'skill-selection'; text: string }
   | { kind: 'question-answer'; token: string; text: string }
   | { kind: 'ended-question' }
-  | { kind: 'new-task' | 'session-prompt'; content: TelegramContent; extensions?: PromptExtension[] };
+  | { kind: 'new-task' | 'session-prompt'; content: TelegramContent; extensions?: PromptExtension[]; explicitPrompt?: boolean };
 
 export interface InputContext {
   botId: number;
@@ -148,6 +148,7 @@ export function classifyMessage(message: Message, content: TelegramContent, cont
     if (parsed.kind === 'prompt') return {
       kind:parsed.action === 'new' ? 'new-task' : 'session-prompt',
       content:withContext(parsed.text),
+      ...(parsed.action === 'p' ? {explicitPrompt:true} : {}),
       ...(parsed.extensions.length ? {extensions:parsed.extensions} : {}),
     };
     if (parsed.kind === 'command' && (content.images.length || content.documents?.length)) {
