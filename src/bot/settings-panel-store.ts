@@ -59,9 +59,10 @@ export class SettingsPanelStore {
       // prompt may mutate configuration, including while another input is active.
       decoded.capacityInput = false;
       decoded.folderInput = undefined;
+      decoded.worktreeDirectoryInput = false;
       decoded.folderInputEnded = true;
     }
-    if (!decoded.capacityInput && !decoded.folderInput &&
+    if (!decoded.capacityInput && !decoded.folderInput && !decoded.worktreeDirectoryInput &&
         (!decoded.folderInputEnded || message.text?.startsWith('/'))) return;
     return { ...decoded, changes: new Map(decoded.changes) };
   }

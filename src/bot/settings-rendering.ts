@@ -84,6 +84,11 @@ export async function renderSettings(
         page: 'typing',
       });
       button('📁 Runtime folders', {kind:'page',page:'folders'});
+      button('Choose where new worktrees are saved', {kind:'page',page:'worktree-directory'});
+    } else if (page === 'worktree-directory') {
+      text = `New worktree location\nRoot: ${codeHtml(chat.worktree_directory ?? 'worktrees')}\nRelative roots start from the selected source execution directory. Branch names are appended, including nested names.\nChanges apply only to future worktrees. Existing sessions stay where they are.`;
+      button('Choose a worktree root', {kind:'worktree-directory',input:true});
+      button('Use default root', {kind:'worktree-directory',reset:true}, (chat.worktree_directory ?? 'worktrees') === 'worktrees');
     } else if (page === 'folders') {
       const folders = chat.folder_options ?? [];
       const sole = folders[0] ?? '.';
@@ -140,7 +145,7 @@ export async function renderSettings(
       });
     if (page !== 'capacity') button('✅ Save & exit', { kind: 'close' });
     const body = text.startsWith('Settings\n') ? text : `Settings\n${text}`;
-    const extra = { ...(page === 'folders' ? {parse_mode:'HTML' as const} : {}), reply_markup: { inline_keyboard: rows } };
+    const extra = { ...(['folders','worktree-directory'].includes(page) ? {parse_mode:'HTML' as const} : {}), reply_markup: { inline_keyboard: rows } };
     if (panel.messageId === 0) {
       const message = await sendTo(deps.api, panel.destination, body, extra);
       panel.messageId = message.message_id;
@@ -151,7 +156,8 @@ export async function renderSettings(
     panel.revision = revision;
     panel.offset = offset;
     panel.capacityInput = page === 'capacity';
-    if (panel.folderInput) panel.folderInputEnded = true;
+    if (panel.folderInput || panel.worktreeDirectoryInput) panel.folderInputEnded = true;
+    panel.worktreeDirectoryInput = false;
     panel.folderInput = undefined;
     deps.save(panel);
   }

@@ -6,6 +6,7 @@ import { parseDocument, stringify } from 'yaml';
 import { z } from 'zod';
 import type { AppConfig, InstanceConfig } from '../shared/contracts.js';
 import { isMentionableSkillName } from './skill-commands.js';
+import { currentConfigVersion, migrateConfig } from './config-migrations.js';
 
 export class ConfigError extends Error {
   constructor(readonly keys: readonly string[], detail: string) {
@@ -39,7 +40,7 @@ const argumentSchema = literal.refine(value => {
   return !Object.hasOwn(forbiddenArgs, flag) && !flag.startsWith('--from-');
 });
 const configSchema = z.object({
-  version: z.literal(1).optional(),
+  version: z.literal(2),
   terminated: z.boolean().optional(),
   bots: z.array(z.object({
     id: positiveInteger,
@@ -55,6 +56,7 @@ const configSchema = z.object({
       all_messages_are_prompts: z.boolean().default(true),
       users_can_propose_prompts: z.boolean().default(false),
       create_topic_worktrees: z.boolean().default(false),
+      worktree_directory: nonempty.default('worktrees'),
       folder_options: z.array(relativeFolderPath).default([]).transform(paths => [...new Set(paths)]),
       typing_indicators: z.enum(['disabled', 'streaming', 'inference']).default('disabled'),
       default_model_preset: z.string().regex(/^[A-Za-z][\w-]*$/).optional(),
@@ -94,7 +96,7 @@ function cleanupFailure(primary: ConfigError | undefined, error: unknown, diagno
 }
 
 function validate(value: unknown, configPath: string): AppConfig {
-  const result = configSchema.safeParse(value);
+  const result = configSchema.safeParse(migrateConfig(value));
   if (!result.success) {
     const keys = [...new Set(result.error.issues.map(issue => issue.path.join('.') || 'config'))];
     throw failure(configPath, keys, 'Invalid configuration fields; check types, paths, bot credentials, URLs, and runtime settings.');
@@ -245,7 +247,7 @@ export function writeConfig(config: AppConfig): void {
     const parentPath = realpathSync(dirname(path));
     temporary = join(dirname(path), `.${randomBytes(16).toString('hex')}.tmp`);
     fd = openSync(temporary, constants.O_CREAT | constants.O_EXCL | constants.O_WRONLY | constants.O_NOFOLLOW, 0o600);
-    writeFileSync(fd, stringify({ version: 1, ...document }), 'utf8');
+    writeFileSync(fd, stringify({ version: currentConfigVersion, ...document }), 'utf8');
     if (before.file) {
       const temp = fstatSync(fd);
       if (temp.uid !== before.file.uid || temp.gid !== before.file.gid) fchownSync(fd, before.file.uid, before.file.gid);

@@ -57,7 +57,7 @@ export async function routeEntry(deps: InputEntryDependencies, ctx: Context, int
     deps.clearTermination();
     const settingsPanel = deps.settingsReplyPanel(ctx);
     if (settingsPanel) {
-      if (settingsPanel.capacityInput || settingsPanel.folderInput) await deps.saveSettingsReply(ctx, settingsPanel);
+      if (settingsPanel.capacityInput || settingsPanel.folderInput || settingsPanel.worktreeDirectoryInput) await deps.saveSettingsReply(ctx, settingsPanel);
       return undefined;
     }
     if (ctx.inlineQuery) {

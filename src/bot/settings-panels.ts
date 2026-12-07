@@ -101,6 +101,28 @@ export class SettingsPanels {
       await ctx.answerCallbackQuery('This setting is no longer available. Open /settings again.');
       return;
     }
+    if (action.kind === 'worktree-directory') {
+      await this.deps.panels.access(ctx, panel, true);
+      if (action.input) {
+        panel.worktreeDirectoryInput = true;
+        panel.capacityInput = false;
+        panel.folderInput = undefined;
+        panel.revision++;
+        panel.choices = [{kind:'page',page:'worktree-directory'}];
+        await ctx.answerCallbackQuery();
+        await this.deps.api.editMessageReplyMarkup(panel.chatId, panel.messageId, {reply_markup:{inline_keyboard:[]}});
+        const prompt = await replyTo(ctx, panel.destination,
+          'Reply to this message with the root for new worktrees. Use an absolute path or a path relative to the selected source execution directory.',
+          {reply_markup:{force_reply:true,inline_keyboard:[[{text:'Cancel',callback_data:`settings:${panel.token}:${panel.revision}:0`}]]}});
+        if (panel.folderInputEnded) panel.retiredMessageIds = [...(panel.retiredMessageIds ?? []), panel.messageId];
+        panel.messageId = prompt.message_id;
+        this.deps.panels.save(panel);
+      } else if (action.reset) {
+        await ctx.answerCallbackQuery();
+        await this.mutations.saveWorktreeDirectory(ctx, panel);
+      }
+      return;
+    }
     if (action.kind === 'folders') {
       const config = await this.deps.panels.access(ctx,panel,true);
       if (action.input) {
@@ -155,6 +177,8 @@ export class SettingsPanels {
       panel.choices = [];
       panel.capacityInput = false;
       panel.folderInput = undefined;
+      if (panel.worktreeDirectoryInput) panel.folderInputEnded = true;
+      panel.worktreeDirectoryInput = false;
       this.deps.panels.save(panel);
       return;
     }

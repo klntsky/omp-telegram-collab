@@ -21,6 +21,12 @@ export interface SettingsMutationDependencies {
 export class SettingsMutations {
   constructor(private readonly deps: SettingsMutationDependencies) {}
   async saveReply(ctx: Context, panel: SettingsPanel): Promise<void> {
+    if (panel.worktreeDirectoryInput) {
+      const input = ctx.message && 'text' in ctx.message ? ctx.message.text ?? '' : '';
+      if (!input.trim() || input.includes('\0')) throw new Error('Reply with a nonempty path without NUL characters.');
+      await this.saveWorktreeDirectory(ctx, panel, input);
+      return;
+    }
     if (panel.folderInput) {
       const input = ctx.message && 'text' in ctx.message ? ctx.message.text?.trim() ?? '' : '';
       const paths = [...new Set(input.split('\n').map(path => path.trim()).filter(Boolean))];
@@ -53,6 +59,18 @@ export class SettingsMutations {
     });
     this.deps.panels.save(panel);
     await this.deps.render(panel, config, 'root');
+  }
+  async saveWorktreeDirectory(ctx: Context, panel: SettingsPanel, root = 'worktrees'): Promise<void> {
+    const config = await this.deps.panels.access(ctx, panel, true);
+    const chat = findInstance(config, this.deps.id(), panel.chatId)!.instance.chats.find(chat => chat.botId === this.deps.id() && chat.chatId === panel.chatId)!;
+    const before = panel.changes.get('worktree-directory')?.before ?? chat.worktree_directory ?? 'worktrees';
+    chat.worktree_directory = root;
+    writeConfig(config);
+    findInstance(this.deps.config, this.deps.id(), panel.chatId)!.instance.chats.find(chat => chat.botId === this.deps.id() && chat.chatId === panel.chatId)!.worktree_directory = root;
+    if (before === root) panel.changes.delete('worktree-directory');
+    else panel.changes.set('worktree-directory', {label:'New worktree root',before,after:root});
+    this.deps.panels.save(panel);
+    await this.deps.render(panel, config, 'worktree-directory');
   }
   async apply(ctx: Context, panel: SettingsPanel, action: Extract<SettingsAction, {kind: 'set' | 'default' | 'typing'}>): Promise<void> {
     const recordChange = (page: SettingsKey, label: string, before: string, after: string) => {
