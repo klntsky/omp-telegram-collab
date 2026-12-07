@@ -6,6 +6,7 @@ import { setupCollaborationTest } from '../helpers/collaboration-fixture.js';
 import { bounded } from '../helpers/async.js';
 import { createManagedTopic, enrollForum, replyText } from '../helpers/telegram-actions.js';
 import { completeWriteTask, createWriteTask, readSessionHistory, writeScenario } from '../helpers/model-tasks.js';
+import { telegramTestTimeouts } from '../../../scripts/lib/telegram-test-deadline.js';
 
 const delivered = z.object({
   method: z.literal('sendRichMessage'),
@@ -18,7 +19,7 @@ export function registerReplyReceiptRecovery(): void {
   // history, then replay through wire history and fork both prompt and answer
   // anchors without treating different parent representations as different entries.
   // Normal fork workflows do not reconnect after native-only receipt recovery.
-  test('history recovery correlates a prompt receipt missed before ingestion to the originating Telegram message', { timeout: 240000 }, async t => {
+  test('history recovery correlates a prompt receipt missed before ingestion to the originating Telegram message', { timeout: telegramTestTimeouts.provision + 240000 }, async t => {
     const task = createWriteTask('reply-missed-receipt');
     const model = Promise.withResolvers<void>();
     let resume: (() => void) | undefined;
