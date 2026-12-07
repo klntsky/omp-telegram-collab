@@ -159,25 +159,22 @@ test('worktree preparation excludes concurrent writers and releases its admissio
     assert.equal(retained.content.text, 'Preserve this task');
     assert.deepEqual(retained.preparation, {automaticWorktree: true, worktreeAttempted: false});
   } finally { await worker.close(); store.close(); }
-  const rpcConfig = join(directory, 'worktree.yml');
-  await rm(rpcConfig, {force: true});
+  const retryRoot = join(omp.dataDir, 'bound-retry');
+  config.instances[0]!.chats = [{botId: session.botId, chatId: session.chatId, worktree_directory: retryRoot}];
   try {
     await assert.rejects(runtime.worktree(session, 'prepared-worktree', async () => {
-      // Change the executable only at the final RPC boundary, after registry
-      // discovery; otherwise ENOENT there would not cover worktree process spawn.
-      try { await readFile(rpcConfig); }
+      try { await lstat(retryRoot); }
       catch (error) {
         if (error instanceof Error && 'code' in error && error.code === 'ENOENT') return;
         throw error;
       }
       config.omp.executable = join(omp.dataDir, 'missing-omp');
-    }), error =>
-      error instanceof Error && !(error instanceof WorktreePreparationError) &&
+    }), error => error instanceof Error && !(error instanceof WorktreePreparationError) &&
       'code' in error && error.code === 'ENOENT');
   } finally { config.omp.executable = omp.executable; }
   await runtime.worktree(session, 'prepared-worktree');
   await omp.assertWorktree(session, 'prepared-worktree');
-  assert.deepEqual(await runtime.existingBinding(session), original);
+  assert.equal((await runtime.existingBinding(session))?.sessionId, original.sessionId);
   assert.equal(await runtime.isRunning(session), false);
   const collision = {...session, id: randomUUID().replaceAll('-', ''), cwd: omp.workspace};
   await assert.rejects(runtime.worktree(collision, 'prepared-worktree'), error =>
@@ -189,6 +186,26 @@ test('worktree preparation excludes concurrent writers and releases its admissio
   await omp.assertWorktree(session, 'prepared-worktree');
   const binding = await runtime.ensure(session);
   assert.equal(binding.sessionId, original.sessionId);
+  await runtime.kill(session);
+  const forked = {...session, id: randomUUID(), name: 'Forked worktree history'};
+  const forkReservation = await runtime.reserveSession();
+  forkReservation.bind(forked.id);
+  try { await runtime.fork(session, forked); }
+  finally { forkReservation.release(); }
+  const forkIdentity = (await runtime.existingBinding(forked))?.sessionId;
+  assert.ok(forkIdentity);
+  assert.notEqual(forkIdentity, original.sessionId);
+  await runtime.worktree(forked, 'fork/history');
+  assert.equal(forked.cwd, join(retryRoot, 'fork', 'history'));
+  assert.equal((await runtime.existingBinding(forked))?.sessionId, forkIdentity);
+  const forkPin = JSON.parse(await readFile(join(omp.dataDir, 'sessions', forked.id, 'binding.json'), 'utf8'));
+  const forkHistory = (await readFile(forkPin.sessionFile, 'utf8')).trim().split('\n').map(line => JSON.parse(line));
+  assert.equal(forkHistory.findLast(entry => entry.type === 'model_change')?.model, 'native-extension/extension-model');
+  await runtime.worktree(forked);
+  const firstAutomatic = forked.cwd;
+  await runtime.worktree(forked);
+  assert.notEqual(forked.cwd, firstAutomatic);
+  assert.equal((await runtime.existingBinding(forked))?.sessionId, forkIdentity);
 });
 
 // Permanent native protocol regression: an unbound topic must create its checkout
@@ -227,18 +244,16 @@ test('fresh worktree creates native history only in its final directory without 
   assert.equal(await readFile(join(orphanDirectory, 'unbound.jsonl'), 'utf8'), orphanBytes);
   await runtime.worktree(session, `fresh-native-${session.id}`);
   assert.notEqual(session.cwd, omp.workspace);
-  assert.equal(session.cwd.split('/').at(-1), `telegram-${session.id}`);
+  assert.equal(session.cwd, join(omp.workspace, 'worktrees', `fresh-native-${session.id}`));
   const binding = await runtime.existingBinding(session);
   assert.ok(binding);
   const pin = JSON.parse(await readFile(join(omp.dataDir, 'sessions', session.id, 'binding.json'), 'utf8'));
   const header = JSON.parse((await readFile(pin.sessionFile, 'utf8')).trim());
   assert.equal(header.cwd, session.cwd);
   assert.equal(header.id, pin.sessionId);
-  // Permanent native regressions: no-spawn errors remain retryable, and a native
-  // base alias is supported without accepting a substituted destination symlink.
-  const settings = JSON.parse(await readFile(omp.agentConfigPath, 'utf8'));
+  // Confirmed no-spawn failure is retryable; configured aliases stay supported.
   const retryBase = join(omp.dataDir, 'retry-native-base');
-  await writeFile(omp.agentConfigPath, JSON.stringify({ ...settings, worktree: { base: retryBase } }));
+  config.instances[0]!.chats = [{botId: 1, chatId: 1, worktree_directory: retryBase}];
   const retry = { ...session, id: randomUUID(), cwd: omp.workspace };
   await assert.rejects(runtime.worktree(retry, `retry-${retry.id}`, async () => {
     try { await lstat(retryBase); }
@@ -254,23 +269,50 @@ test('fresh worktree creates native history only in its final directory without 
   assert.ok(await runtime.existingBinding(retry));
   const alias = join(omp.dataDir, 'native-base-alias');
   await symlink(retryBase, alias, 'dir');
-  await writeFile(omp.agentConfigPath, JSON.stringify({ ...settings, worktree: { base: alias } }));
+  config.instances[0]!.chats = [{botId: 1, chatId: 1, worktree_directory: alias}];
   const aliased = { ...session, id: randomUUID(), cwd: omp.workspace };
   // Native Git creation canonicalizes its result:
   // https://github.com/can1357/oh-my-pi/blob/main/packages/coding-agent/src/worktree/git.ts
   await runtime.worktree(aliased, `aliased-${aliased.id}`);
-  assert.equal(aliased.cwd, join(retryBase, `telegram-${aliased.id}`));
+  assert.equal(aliased.cwd, join(retryBase, `aliased-${aliased.id}`));
   assert.ok(await runtime.existingBinding(aliased));
-  // Permanent uncertain-side-effect regression: a failed native hook leaves its
-  // registered checkout intact and durable intent prevents accidental replay.
+  // Failed native hooks preserve their checkout. A direct retry reaches native
+  // collision handling, never reruns the hook or removes its artifacts.
   const hookLog = join(omp.dataDir, 'post-checkout.log');
   await writeFile(join(omp.workspace, '.git', 'hooks', 'post-checkout'), `#!/bin/sh\nprintf 'hook\\n' >> '${hookLog}'\nexit 9\n`, { mode: 0o700 });
   const failed = { ...session, id: randomUUID(), cwd: omp.workspace };
   await assert.rejects(runtime.worktree(failed, `hook-failure-${failed.id}`), error => error instanceof WorktreePreparationError && error.outcome === 'uncertain');
-  const attempt = JSON.parse(await readFile(join(omp.dataDir, 'sessions', failed.id, 'worktree-attempt.json'), 'utf8'));
+  const destination = join(retryBase, `hook-failure-${failed.id}`);
   const registered = await omp.git(omp.workspace, 'worktree', 'list', '--porcelain');
-  assert.ok(registered.includes(`worktree ${attempt.destination}\n`) || registered.includes(`worktree ${await realpath(attempt.destination)}\n`));
-  await assert.rejects(runtime.worktree(failed, `hook-failure-${failed.id}`), error => error instanceof WorktreePreparationError && error.outcome === 'uncertain');
+  assert.ok(registered.includes(`worktree ${destination}\n`) || registered.includes(`worktree ${join(alias, `hook-failure-${failed.id}`)}\n`));
+  await assert.rejects(runtime.worktree(failed, `hook-failure-${failed.id}`), error => error instanceof WorktreePreparationError && error.outcome === 'rejected');
   assert.equal(await readFile(hookLog, 'utf8'), 'hook\n');
   assert.equal(await runtime.existingBinding(failed), undefined);
+  await rm(join(omp.workspace, '.git', 'hooks', 'post-checkout'));
+  config.instances[0]!.chats = [
+    {botId: 1, chatId: 1, worktree_directory: 'relative-root'},
+    {botId: 1, chatId: 2, worktree_directory: retryBase},
+  ];
+  const relative = {...session, id: randomUUID(), cwd: omp.workspace};
+  await runtime.worktree(relative, 'feature/nested');
+  assert.equal(relative.cwd, join(omp.workspace, 'relative-root', 'feature', 'nested'));
+  const absolute = {...session, id: randomUUID(), chatId: 2, cwd: omp.workspace};
+  await runtime.worktree(absolute, 'other/nested');
+  assert.equal(absolute.cwd, join(retryBase, 'other', 'nested'));
+  const malicious = {...session, id: randomUUID(), cwd: omp.workspace};
+  for (const branch of ['../escape', '/absolute', 'nested/../../escape', 'bad..branch', '@{-1}']) {
+    await assert.rejects(runtime.worktree(malicious, branch));
+  }
+  await assert.rejects(lstat(join(omp.dataDir, 'sessions', malicious.id)), {code: 'ENOENT'});
+  await symlink(retryBase, join(omp.workspace, 'relative-root', 'escape'), 'dir');
+  await assert.rejects(runtime.worktree(malicious, 'escape/child'), /canonical directory/);
+  await assert.rejects(lstat(join(retryBase, 'child')), {code: 'ENOENT'});
+  config.instances[0]!.chats = [];
+  const automatic = {...session, id: randomUUID(), cwd: omp.workspace};
+  const automaticAgain = {...session, id: automatic.id, cwd: omp.workspace};
+  await runtime.worktree(automatic);
+  // A second unbound invocation for another history cannot reuse a fixed branch.
+  automaticAgain.id = randomUUID();
+  await runtime.worktree(automaticAgain);
+  assert.notEqual(automatic.cwd, automaticAgain.cwd);
 });

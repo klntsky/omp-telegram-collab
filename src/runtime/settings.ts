@@ -6,7 +6,6 @@ import { formatUsage } from '../usage.js';
 import { PRESET_MODEL_ARGS, ompArguments } from './arguments.js';
 import { record } from './values.js';
 import { childEnvironment } from './environment.js';
-import { resolveWorktreeBase } from './worktree-directory.js';
 interface SettingsDependencies {
   assertActive(): void;
   readonly config: AppConfig;
@@ -15,7 +14,6 @@ interface SettingsDependencies {
 
 // This owner keeps the complete settings transaction and its cleanup together.
 export interface RuntimeSettings {
-  worktreeBase(cwd: string): Promise<string>;
   providerUsage(instanceId: number): Promise<{ heading: string; table: string }[]>;
   availableModelPresets(instanceId: number, discoveryCwd?: string): Promise<string[]>;
   modelPresetDetails(instanceId: number, name: string, discoveryCwd?: string): Promise<{modelRoles: Record<string, string>; defaultThinkingLevel?: string}>;
@@ -49,15 +47,10 @@ export function createSettings(deps: SettingsDependencies): RuntimeSettings {
     let result: unknown;
     try { result = JSON.parse(output); }
     catch (error) { throw new Error(`OMP config get ${key} returned invalid JSON`, { cause: error }); }
-    // Unset optional native settings omit value entirely.
-    if (!record(result) || result.key !== key || (!Object.hasOwn(result, 'value') && key !== 'worktree.base')) {
+    if (!record(result) || result.key !== key || !Object.hasOwn(result, 'value')) {
       throw new Error(`OMP config get ${key} returned an invalid settings response`);
     }
     return result.value;
-  }
-
-  async function worktreeBase(cwd: string): Promise<string> {
-    return resolveWorktreeBase(deps.config, cwd, await nativeSetting(cwd, 'worktree.base'));
   }
 
   async function providerUsage(instanceId: number): Promise<{ heading: string; table: string }[]> {
@@ -132,6 +125,6 @@ export function createSettings(deps: SettingsDependencies): RuntimeSettings {
     return { overlay: { modelRoles, defaultThinkingLevel: defaultThinking }, args, preset: name };
   }
 
-  return { providerUsage, availableModelPresets, modelPresetDetails, presetLaunch, worktreeBase };
+  return { providerUsage, availableModelPresets, modelPresetDetails, presetLaunch };
 }
 

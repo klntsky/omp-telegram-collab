@@ -1,6 +1,6 @@
 import { execFile, type ChildProcess } from 'node:child_process';
-import { lstatSync, realpathSync } from 'node:fs';
-import { chmod, lstat, realpath, mkdir, readdir, unlink } from 'node:fs/promises';
+import { randomUUID } from 'node:crypto';
+import { chmod, lstat, realpath, mkdir, readdir } from 'node:fs/promises';
 import path from 'node:path';
 import type { AppConfig, HostBinding, TopicSession } from '../../shared/contracts.js';
 import type { WorktreeTarget } from '../omp.js';
@@ -23,7 +23,6 @@ interface WorktreeDependencies {
   list(deadline: number): Promise<RegistryHost[]>;
   shutdown(id: string, host: ManagedHost, guard?: 'idle' | 'worktree'): Promise<void>;
   prepare(session: TopicSession): Promise<{ dir: string; pin: DurableBinding }>;
-  worktreeBase(cwd: string): Promise<string>;
   validateCwd(cwd: string): Promise<void>;
   readManagedBinding(session: TopicSession): Promise<DurableBinding | undefined>;
   stopIdle(session: TopicSession): Promise<boolean>;
@@ -68,7 +67,7 @@ export function createWorktree(deps: WorktreeDependencies): RuntimeWorktree {
     return relative === '' || (relative !== '..' && !relative.startsWith(`..${path.sep}`) && !path.isAbsolute(relative));
   }
 
-  function protectPaths(target: WorktreeTarget, pin: DurableBinding): void {
+  async function protectPaths(target: WorktreeTarget, pin: DurableBinding): Promise<void> {
     const protectedPaths = [deps.config.dataDir, deps.config.configPath, pin.sessionFile, target.gitDir, target.commonDir,
       ...deps.config.instances.flatMap(instance => [instance.defaultDir, ...instance.chats.flatMap(chat =>
         (chat.folder_options ?? []).map(option => path.resolve(instance.defaultDir, option)))])];
@@ -78,7 +77,7 @@ export function createWorktree(deps: WorktreeDependencies): RuntimeWorktree {
       let existing = path.resolve(configured);
       while (true) {
         try {
-          if (contains(target.path, realpathSync(existing))) throw new Error(`Worktree contains a protected path: ${configured}`);
+          if (contains(target.path, await realpath(existing))) throw new Error(`Worktree contains a protected path: ${configured}`);
           break;
         } catch (error) {
           if (!errno(error, 'ENOENT')) throw error;
@@ -109,7 +108,7 @@ export function createWorktree(deps: WorktreeDependencies): RuntimeWorktree {
       throw new Error('Worktree Git registration identity changed');
     }
     const target = { path: root, gitDir, commonDir, sessionId: pin.sessionId, dev: directory.dev, ino: directory.ino };
-    protectPaths(target, pin);
+    await protectPaths(target, pin);
     return target;
   }
 
@@ -175,10 +174,10 @@ export function createWorktree(deps: WorktreeDependencies): RuntimeWorktree {
           if (contains(target.path, cwd) || contains(cwd, target.path)) throw new Error('Another managed OMP host uses this worktree');
         }
       }
-      const directory = lstatSync(target.path);
-      if (!directory.isDirectory() || directory.isSymbolicLink() || realpathSync(target.path) !== target.path ||
+      const directory = await lstat(target.path);
+      if (!directory.isDirectory() || directory.isSymbolicLink() || await realpath(target.path) !== target.path ||
           directory.dev !== target.dev || directory.ino !== target.ino) throw new Error(`Worktree directory identity changed: ${target.path}`);
-      protectPaths(target, pin);
+      await protectPaths(target, pin);
       // Git owns dirty/locked-worktree refusal and exact-path registration updates.
       // https://github.com/git/git/blob/master/builtin/worktree.c (remove_worktree)
       await git(target.commonDir, ['worktree', 'remove', '--', target.path]);
@@ -208,10 +207,72 @@ export function createWorktree(deps: WorktreeDependencies): RuntimeWorktree {
     const activity = deps.hostActivity(session.id);
     if (activity.busy || activity.leases || deps.pending.has(session.id)) throw new Error('OMP host is busy; wait for the current turn and queued messages to finish before switching worktrees');
     if (!/^[A-Za-z0-9_-]{1,128}$/.test(session.id)) throw new Error('Invalid managed session identifier');
-    // Fence before the first await: even a dormant session's history must have
-    // only one writer while native /worktree relocates it.
     let mutationStarted = false;
     const operation = Promise.resolve().then(async () => {
+      const source = await realpath(session.cwd);
+      await deps.validateCwd(source);
+      const name = branch ?? `telegram-${randomUUID()}`;
+      // Native validation is read-only and precedes every directory/header write.
+      const validatedName = await git(source, ['check-ref-format', '--branch', name]);
+      if (validatedName !== name || path.isAbsolute(name) || name.split('/').some(part => part === '.' || part === '..' || part === '')) {
+        throw new Error('Invalid worktree branch path');
+      }
+      const instance = deps.config.instances.find(instance => instance.id === session.instanceId)!;
+      const chat = instance.chats.find(chat => chat.botId === session.botId && chat.chatId === session.chatId);
+      const base = path.resolve(source, chat?.worktree_directory ?? 'worktrees');
+      const destination = path.resolve(base, name);
+      if (!contains(base, destination) || destination === base) throw new Error('Invalid worktree destination');
+      // Configured roots may be aliases. Branch components may not be aliases.
+      async function destinationParent(): Promise<{ parent: string; dev: number; ino: number }> {
+        await beforeMutation?.();
+        await mkdir(base, { recursive: true });
+        const canonicalBase = await realpath(base);
+        let parent = canonicalBase;
+        for (const component of name.split('/').slice(0, -1)) {
+          parent = path.join(parent, component);
+          try { await mkdir(parent); } catch (error) { if (!errno(error, 'EEXIST')) throw error; }
+          const identity = await lstat(parent);
+          if (!identity.isDirectory() || identity.isSymbolicLink() || await realpath(parent) !== parent) {
+            throw new Error('Worktree branch parent is not a canonical directory');
+          }
+        }
+        const identity = await lstat(parent);
+        return { parent, dev: identity.dev, ino: identity.ino };
+      }
+      async function createCheckout(): Promise<{ text: string; cwd: string }> {
+        const identity = await destinationParent();
+        await beforeMutation?.();
+        deps.assertActive();
+        if (deps.closed) throw new Error('OMP runtime is stopping');
+        const existingBranch = await git(source, ['for-each-ref', '--format=%(refname)', `refs/heads/${name}`]);
+        const collision = existingBranch?.split('\n').includes(`refs/heads/${name}`);
+        const parent = await realpath(path.dirname(destination));
+        const parentIdentity = await lstat(parent);
+        if (parent !== identity.parent || parentIdentity.dev !== identity.dev || parentIdentity.ino !== identity.ino) {
+          throw new Error('Worktree destination parent identity changed');
+        }
+        const canonicalDestination = path.join(parent, path.basename(name));
+        let text: string;
+        try { text = await worktreeCli(source, name, canonicalDestination, () => { mutationStarted = true; }); }
+        catch (error) {
+          if (collision) throw new WorktreePreparationError('rejected', error instanceof Error ? error : new Error(String(error)));
+          throw error;
+        }
+        const currentParent = await lstat(await realpath(path.dirname(destination)));
+        const directory = await lstat(destination);
+        const cwd = await realpath(destination);
+        if (!directory.isDirectory() || directory.isSymbolicLink() ||
+            cwd !== path.join(identity.parent, path.basename(name)) ||
+            currentParent.dev !== identity.dev || currentParent.ino !== identity.ino) {
+          throw new Error('Native worktree destination identity changed');
+        }
+        await deps.validateCwd(cwd);
+        const inventory = await git(source, ['worktree', 'list', '--porcelain', '-z']);
+        if (!inventory?.split('\0').some(entry => entry === `worktree ${cwd}` || entry === `worktree ${destination}`)) {
+          throw new Error('Native worktree is not registered at the requested destination');
+        }
+        return { text, cwd };
+      }
       const sessionDir = path.resolve(deps.config.dataDir, 'sessions', session.id);
       await beforeMutation?.();
       await mkdir(sessionDir, { recursive: true, mode: 0o700 });
@@ -223,67 +284,17 @@ export function createWorktree(deps: WorktreeDependencies): RuntimeWorktree {
       // orphan histories deliberately retain the native history-preserving route.
       const binding = await deps.readManagedBinding(session);
       const entries = await readdir(sessionDir);
-      if (!binding && entries.includes('worktree-attempt.json')) {
-        throw new WorktreePreparationError('uncertain', new Error('A previous native worktree attempt requires explicit recovery'));
-      }
       if (!binding && !entries.some(name => name.endsWith('.jsonl')) && !deps.managed.has(session.id)) {
         using ownership = await acquireHostOwnership(sessionDir);
         // Recheck after taking the OS writer fence, not merely after registry lookup.
         if (await deps.readManagedBinding(session) || (await readdir(sessionDir)).some(name => name.endsWith('.jsonl'))) {
           throw new Error('Managed history appeared during worktree preparation');
         }
-        const source = await realpath(session.cwd);
-        await deps.validateCwd(source);
-        const base = await deps.worktreeBase(source);
-        const destination = path.join(base, `telegram-${session.id}`);
-        const name = branch ?? `telegram-${session.id}`;
-        const existingBranch = await git(source, ['for-each-ref', '--format=%(refname)', `refs/heads/${name}`]);
-        if (existingBranch?.split('\n').includes(`refs/heads/${name}`)) {
-          throw new WorktreePreparationError('rejected', new Error(`Branch '${name}' already exists; pick another name.`));
-        }
-        // https://github.com/can1357/oh-my-pi/blob/main/packages/coding-agent/src/cli/worktree-cli.ts
-        await beforeMutation?.();
-        deps.assertActive();
-        if (deps.closed || deps.pending.has(session.id) || deps.managed.has(session.id) ||
-            deps.hostActivity(session.id).busy || deps.hostActivity(session.id).leases) throw new Error('OMP host is busy');
-        await mkdir(base, { recursive: true });
-        const canonicalBase = await realpath(base);
-        const baseIdentity = await lstat(canonicalBase);
-        const canonicalDestination = path.join(canonicalBase, path.basename(destination));
+        const { text, cwd } = await createCheckout();
         await beforeMutation?.();
         deps.assertActive();
         if (deps.closed) throw new Error('OMP runtime is stopping');
-        // This durable intent precedes native execution: a hook, timeout or crash
-        // may leave a checkout without a binding. Never replay or delete it.
-        const attemptFile = path.join(sessionDir, 'worktree-attempt.json');
-        await privateFile(attemptFile, JSON.stringify({ source, destination, branch: name }), true);
-        let text: string;
-        try {
-          text = await worktreeCli(source, name, destination, () => { mutationStarted = true; });
-        } catch (error) {
-          // Only a confirmed-unsent command may discard our own exclusive intent.
-          // Successful spawn, hooks and timeouts can all leave native side effects.
-          if (!mutationStarted) await unlink(attemptFile);
-          throw error;
-        }
-        const destinationIdentity = await lstat(destination);
-        const currentBase = await lstat(await realpath(base));
-        const cwd = await realpath(destination);
-        if (!destinationIdentity.isDirectory() || destinationIdentity.isSymbolicLink() ||
-            cwd !== canonicalDestination || currentBase.dev !== baseIdentity.dev || currentBase.ino !== baseIdentity.ino) {
-          throw new Error('Native worktree destination identity changed');
-        }
-        await deps.validateCwd(cwd);
-        const inventory = await git(source, ['worktree', 'list', '--porcelain', '-z']);
-        const registered = inventory?.split('\0');
-        if (!registered?.includes(`worktree ${cwd}`) && !registered?.includes(`worktree ${destination}`)) {
-          throw new Error('Native worktree is not registered at the requested destination');
-        }
-        await beforeMutation?.();
-        deps.assertActive();
-        if (deps.closed) throw new Error('OMP runtime is stopping');
-        const finalSession = { ...session, cwd };
-        await deps.prepare(finalSession);
+        await deps.prepare({ ...session, cwd });
         session.cwd = cwd;
         return text;
       }
@@ -307,6 +318,7 @@ export function createWorktree(deps: WorktreeDependencies): RuntimeWorktree {
       // Missing lifecycle/registry entries cannot prove that an initializing
       // supervisor has released the session. Keep exclusion through publication.
       using ownership = await acquireHostOwnership(dir);
+      const checkout = await createCheckout();
       await beforeMutation?.();
       const launch = await deps.presetLaunch(session);
       const config = path.join(dir, 'worktree.yml');
@@ -320,7 +332,7 @@ export function createWorktree(deps: WorktreeDependencies): RuntimeWorktree {
       await beforeMutation?.();
       deps.assertActive();
       if (deps.closed) throw new Error('OMP runtime is stopping');
-      const result = await worktreeRpc(config, pin, launch.args, () => { mutationStarted = true; }, branch);
+      const result = await worktreeRpc(config, pin, launch.args, () => { mutationStarted = true; }, checkout.cwd);
       const state = result.state;
       if (state.sessionId !== pin.sessionId || typeof state.sessionFile !== 'string') {
         throw new Error('Native OMP worktree returned an invalid session identity');
@@ -329,21 +341,15 @@ export function createWorktree(deps: WorktreeDependencies): RuntimeWorktree {
       const header = await readHeader(sessionFile);
       const cwd = await realpath(header.cwd);
       await deps.validateCwd(cwd);
-      if (header.id !== pin.sessionId || header.cwd !== cwd) throw new Error('Native OMP worktree history identity changed');
+      if (header.id !== pin.sessionId || header.cwd !== cwd || cwd !== checkout.cwd) {
+        throw new Error(result.text || 'Native OMP relocation did not preserve the requested history identity and destination');
+      }
       await beforeMutation?.();
       await chmod(sessionFile, 0o600);
       await beforeMutation?.();
       await writeBinding(dir, { ...pin, cwd, sessionFile });
       session.cwd = cwd;
-      if (cwd === pin.cwd) {
-        // createSessionWorktree rejects an existing branch before calling the backend:
-        // https://github.com/can1357/oh-my-pi/blob/main/packages/coding-agent/src/session/session-worktree.ts
-        // Other command output is not proof that creation had no side effects.
-        const text = result.text || 'OMP worktree command did not move the session';
-        const rejected = branch !== undefined && text === `Worktree creation failed: Branch '${branch}' already exists; pick another name.`;
-        throw new WorktreePreparationError(rejected ? 'rejected' : 'uncertain', new Error(text));
-      }
-      return result.text;
+      return [checkout.text, result.text].filter(Boolean).join('\n');
     });
     deps.stopping.set(session.id, operation.then(() => undefined, () => undefined));
     try { return await operation; }

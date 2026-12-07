@@ -126,7 +126,6 @@ export class OmpRuntime implements Omp {
       list: (deadline) => runtime.#registry.list(deadline),
       shutdown: (id, host, guard) => runtime.#retirement.shutdown(id, host, guard),
       prepare: (session) => runtime.#paths.prepare(session),
-      worktreeBase: (cwd) => runtime.#settings.worktreeBase(cwd),
       validateCwd: (cwd) => runtime.#paths.validateCwd(cwd),
       readManagedBinding: (session) => runtime.#paths.readManagedBinding(session),
       stopIdle: async (session) => {

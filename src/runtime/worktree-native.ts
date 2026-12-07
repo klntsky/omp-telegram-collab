@@ -37,7 +37,7 @@ export function createNativeWorktreeCommands(deps: {
     return await promise;
   }
 
-  async function worktreeRpc(config: string, pin: DurableBinding, args: string[], started: () => void, branch?: string): Promise<{ text: string; state: Record<string, unknown> }> {
+  async function worktreeRpc(config: string, pin: DurableBinding, args: string[], started: () => void, destination: string): Promise<{ text: string; state: Record<string, unknown> }> {
     // This temporary process needs no UI, skill, context-file or LSP discovery.
     // Keep extensions: SDK createAgentSession must register extension providers
     // before restoring a session model; --no-tools would disable that registration.
@@ -103,7 +103,7 @@ export function createNativeWorktreeCommands(deps: {
       else resolve();
     });
     child.stdin.on('error', error => { failure ??= error; });
-    child.stdin.write(`${JSON.stringify({ id: 'worktree', type: 'prompt', message: `/worktree${branch ? ` ${branch}` : ''}` })}\n`);
+    child.stdin.write(`${JSON.stringify({ id: 'worktree', type: 'prompt', message: `/move ${destination}` })}\n`);
     try {
       await completion;
       return { text: outputs.join('\n'), state: state! };
