@@ -23,6 +23,8 @@ import { setupOmpEnvironment } from '../e2e/helpers/omp-environment.js';
 // admission fence. A native branch collision must be distinguished from ambiguous
 // relocation failures without changing the rejected session's binding. Failed
 // process creation must retain its OS error so the same operation remains retryable.
+// An extension-defined persisted model must survive native relocation; built-in
+// model fixtures cannot catch accidentally disabling provider registration.
 test('worktree preparation excludes concurrent writers and releases its admission fence after authorization failure', { timeout: 120000 }, async t => {
   const cleanup: Array<() => unknown | Promise<unknown>> = [];
   t.after(async () => {
@@ -37,10 +39,22 @@ test('worktree preparation excludes concurrent writers and releases its admissio
     signal: t.signal, diagnostic: t.diagnostic.bind(t),
     after: ((close: () => unknown | Promise<unknown>) => { cleanup.push(close); }) as TestContext['after'],
   }, { scenarios: [] });
+  const extension = join(omp.dataDir, 'native-provider.mjs');
+  await writeFile(extension, `export default function (pi) {
+    pi.registerProvider("native-extension", {
+      baseUrl: ${JSON.stringify(omp.provider.baseUrl)}, apiKey: "fixture-extension-key",
+      api: "openai-completions",
+      models: [{id: "extension-model", name: "Extension Model", reasoning: false,
+        input: ["text"], cost: {input: 0, output: 0, cacheRead: 0, cacheWrite: 0},
+        contextWindow: 128000, maxTokens: 1024}],
+    });
+  }`);
+  const args = [...omp.args, '--extension', extension];
+  args[args.indexOf('--model') + 1] = 'native-extension/extension-model';
   const config = emptyConfig(join(omp.dataDir, 'config.yaml'));
   config.dataDir = omp.dataDir;
   config.instances = [{ id: 1, defaultDir: omp.workspace, chats: [] }];
-  config.omp = { executable: omp.executable, args: [...omp.args, '--no-skills'], maxSessions: 1, startupTimeoutMs: 60000 };
+  config.omp = { executable: omp.executable, args: [...args, '--no-skills'], maxSessions: 1, startupTimeoutMs: 60000 };
   const runtime = new OmpRuntime(config);
   writeConfig(config);
   const session: TopicSession = {
@@ -163,6 +177,9 @@ test('worktree preparation excludes concurrent writers and releases its admissio
   await assert.rejects(runtime.worktree(collision, 'prepared-worktree'), error =>
     error instanceof WorktreePreparationError && error.outcome === 'rejected');
   assert.equal(collision.cwd, omp.workspace);
+  const relocated = JSON.parse(await readFile(join(directory, 'binding.json'), 'utf8')) as {sessionFile: string};
+  const history = (await readFile(relocated.sessionFile, 'utf8')).trim().split('\n').map(line => JSON.parse(line));
+  assert.equal(history.findLast(entry => entry.type === 'model_change')?.model, 'native-extension/extension-model');
   await omp.assertWorktree(session, 'prepared-worktree');
   const binding = await runtime.ensure(session);
   assert.equal(binding.sessionId, original.sessionId);

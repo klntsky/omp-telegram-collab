@@ -9,7 +9,6 @@ import { privateFile, writeBinding, readHeader } from './files.js';
 import { errno, record } from './values.js';
 import { childEnvironment } from './environment.js';
 import { acquireHostOwnership } from '../host-ownership.mjs';
-import { ompArguments } from './arguments.js';
 interface WorktreeDependencies {
   readonly config: AppConfig;
   reserveSession(sessionId?: string, beforeMutation?: () => Promise<void>): Promise<{ bind(id: string): void; release(): void }>;
@@ -235,8 +234,10 @@ export function createWorktree(deps: WorktreeDependencies): RuntimeWorktree {
       const config = path.join(dir, 'worktree.yml');
       // RPC needs the session's model settings, but no Collab room or managed
       // host lifecycle. The final host starts only after relocation completes.
+      // cfgCollabAutoStart uses the enum off/view/control, not a boolean:
+      // https://github.com/can1357/oh-my-pi/blob/main/packages/coding-agent/src/collab/settings.ts
       await privateFile(config, JSON.stringify({
-        ...launch.overlay, collab: { autoStart: false }, startup: { checkUpdate: false, setupWizard: false },
+        ...launch.overlay, collab: { autoStart: 'off' }, startup: { checkUpdate: false, setupWizard: false },
       }));
       await beforeMutation?.();
       deps.assertActive();
@@ -276,21 +277,15 @@ export function createWorktree(deps: WorktreeDependencies): RuntimeWorktree {
   }
 
   async function worktreeRpc(config: string, pin: DurableBinding, args: string[], started: () => void, branch?: string): Promise<{ text: string; state: Record<string, unknown> }> {
-    // This temporary process executes only the native command, not an agent.
-    // main.ts createSession and cli/args.ts reject explicit extensions together
-    // with --no-tools, so omit discovery overrides but retain model/profile config.
-    // https://github.com/can1357/oh-my-pi/blob/main/packages/coding-agent/src/main.ts
-    // https://github.com/can1357/oh-my-pi/blob/main/packages/coding-agent/src/cli/args.ts
-    // These supported switches reduce startup work; they do not disable the
-    // model registry's noninteractive background discovery.
-    const omitted: Record<string, true> = {
-      '--extension': true, '-e': true, '--hook': true, '--trusted-extension': true, '--tools': true, '--skills': true,
-    };
-    const nativeArgs = ompArguments(args).filter(argument => !omitted[argument.flag]).flatMap(argument => argument.args);
+    // This temporary process needs no UI, skill, context-file or LSP discovery.
+    // Keep extensions: SDK createAgentSession must register extension providers
+    // before restoring a session model; --no-tools would disable that registration.
+    // https://github.com/can1357/oh-my-pi/blob/main/packages/coding-agent/src/sdk.ts
+    // Model registry discovery remains enabled: native RPC requires a valid model.
     const child = spawn(deps.config.omp.executable, [
-      ...nativeArgs, '--mode', 'rpc', '--resume', pin.sessionFile,
+      ...args, '--mode', 'rpc', '--resume', pin.sessionFile,
       '--cwd', pin.cwd, '--config', config, '--no-title',
-      '--no-tools', '--no-skills', '--no-rules', '--no-context-files', '--no-ui',
+      '--no-skills', '--no-rules', '--no-context-files', '--no-ui', '--no-lsp',
     ], { cwd: pin.cwd, env: childEnvironment(), stdio: ['pipe', 'pipe', 'pipe'] });
     // Node emits spawn only after successful process creation. An error without
     // spawn (ENOENT/EAGAIN) proves no native command executed and is retryable.
