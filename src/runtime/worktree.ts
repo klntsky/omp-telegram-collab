@@ -9,6 +9,7 @@ import { privateFile, writeBinding, readHeader } from './files.js';
 import { errno, record } from './values.js';
 import { childEnvironment } from './environment.js';
 import { acquireHostOwnership } from '../host-ownership.mjs';
+import { ompArguments } from './arguments.js';
 interface WorktreeDependencies {
   readonly config: AppConfig;
   reserveSession(sessionId?: string, beforeMutation?: () => Promise<void>): Promise<{ bind(id: string): void; release(): void }>;
@@ -240,8 +241,7 @@ export function createWorktree(deps: WorktreeDependencies): RuntimeWorktree {
       await beforeMutation?.();
       deps.assertActive();
       if (deps.closed) throw new Error('OMP runtime is stopping');
-      mutationStarted = true;
-      const result = await worktreeRpc(config, pin, launch.args, branch);
+      const result = await worktreeRpc(config, pin, launch.args, () => { mutationStarted = true; }, branch);
       const state = result.state;
       if (state.sessionId !== pin.sessionId || typeof state.sessionFile !== 'string') {
         throw new Error('Native OMP worktree returned an invalid session identity');
@@ -275,11 +275,26 @@ export function createWorktree(deps: WorktreeDependencies): RuntimeWorktree {
     finally { deps.stopping.delete(session.id); }
   }
 
-  async function worktreeRpc(config: string, pin: DurableBinding, args: string[], branch?: string): Promise<{ text: string; state: Record<string, unknown> }> {
+  async function worktreeRpc(config: string, pin: DurableBinding, args: string[], started: () => void, branch?: string): Promise<{ text: string; state: Record<string, unknown> }> {
+    // This temporary process executes only the native command, not an agent.
+    // main.ts createSession and cli/args.ts reject explicit extensions together
+    // with --no-tools, so omit discovery overrides but retain model/profile config.
+    // https://github.com/can1357/oh-my-pi/blob/main/packages/coding-agent/src/main.ts
+    // https://github.com/can1357/oh-my-pi/blob/main/packages/coding-agent/src/cli/args.ts
+    // These supported switches reduce startup work; they do not disable the
+    // model registry's noninteractive background discovery.
+    const omitted: Record<string, true> = {
+      '--extension': true, '-e': true, '--hook': true, '--trusted-extension': true, '--tools': true, '--skills': true,
+    };
+    const nativeArgs = ompArguments(args).filter(argument => !omitted[argument.flag]).flatMap(argument => argument.args);
     const child = spawn(deps.config.omp.executable, [
-      ...args, '--mode', 'rpc', '--resume', pin.sessionFile,
+      ...nativeArgs, '--mode', 'rpc', '--resume', pin.sessionFile,
       '--cwd', pin.cwd, '--config', config, '--no-title',
+      '--no-tools', '--no-skills', '--no-rules', '--no-context-files', '--no-ui',
     ], { cwd: pin.cwd, env: childEnvironment(), stdio: ['pipe', 'pipe', 'pipe'] });
+    // Node emits spawn only after successful process creation. An error without
+    // spawn (ENOENT/EAGAIN) proves no native command executed and is retryable.
+    child.once('spawn', started);
     deps.skillProcesses.add(child);
     let buffer = '';
     let diagnostics = '';
@@ -336,10 +351,6 @@ export function createWorktree(deps: WorktreeDependencies): RuntimeWorktree {
     try {
       await completion;
       return { text: outputs.join('\n'), state: state! };
-    } catch (error) {
-      // Once RPC starts, a timeout/transport failure can follow branch creation.
-      // Retrying the command would replay an ambiguously applied mutation.
-      throw new WorktreePreparationError('uncertain', error instanceof Error ? error : new Error(String(error)));
     } finally {
       deps.skillProcesses.delete(child);
     }

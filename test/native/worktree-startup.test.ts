@@ -2,9 +2,13 @@ import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
-import { readFile, writeFile } from 'node:fs/promises';
+import { readFile, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import test, { type TestContext } from 'node:test';
+import { Bot } from 'grammy';
+import { Store } from '../../src/store.js';
+import { PromptPreparation } from '../../src/bot/prompt-preparation.js';
+import { PromptWorker } from '../../src/bot/prompt-worker.js';
 import type { TopicSession } from '../../shared/contracts.js';
 import { emptyConfig, writeConfig } from '../../src/config.js';
 import { OmpRuntime } from '../../src/runtime.js';
@@ -17,7 +21,8 @@ import { setupOmpEnvironment } from '../e2e/helpers/omp-environment.js';
 // Permanent: relocation must exclude concurrent admission and an unpublished
 // supervisor holding history ownership; authorization refusal must release its
 // admission fence. A native branch collision must be distinguished from ambiguous
-// relocation failures without changing the rejected session's binding.
+// relocation failures without changing the rejected session's binding. Failed
+// process creation must retain its OS error so the same operation remains retryable.
 test('worktree preparation excludes concurrent writers and releases its admission fence after authorization failure', { timeout: 120000 }, async t => {
   const cleanup: Array<() => unknown | Promise<unknown>> = [];
   t.after(async () => {
@@ -95,6 +100,61 @@ test('worktree preparation excludes concurrent writers and releases its admissio
   assert.equal(await omp.git(omp.workspace, 'for-each-ref', '--format=%(refname)', 'refs/heads/prepared-worktree'), '');
   process.kill(pausedPid!, 'SIGKILL');
   await exited;
+  // Permanent: shutdown at native admission must preserve the queued task and
+  // content across recovery, unlike a post-spawn uncertain mutation.
+  const store = new Store(':memory:');
+  const shutdown = new AbortController();
+  const reason = new Error('Shutdown before native mutation');
+  const pending = store.createSession({
+    botId: 1, chatId: -100, threadId: 2, instanceId: 1, cwd: omp.workspace,
+  }, 'Pending cancellation', undefined, {
+    prompt: {messageId: 1, userId: 1, authorityUserId: 1,
+      content: {text: 'Preserve this task'}, preparation: {automaticWorktree: true}},
+  });
+  store.finishSessionPreparation(pending.id);
+  const options = {config, store, runtime};
+  const preparation = new PromptPreparation({
+    options, bot: new Bot('1:test'), token: '1:test', id: () => 1,
+    stopped: () => false, authorize: async () => {}, currentAdmin: async () => true,
+    requireSessionAssignment: () => {}, dropListener: () => {}, replyPresetText: async () => {},
+  });
+  let authorizations = 0;
+  const worker = new PromptWorker({
+    options, shutdown: shutdown.signal, stopped: () => false, sessionAssigned: () => true,
+    authorizeQueued: async () => {
+      if (++authorizations === 2) { shutdown.abort(reason); throw reason; }
+    },
+    createTopicWorktree: preparation.createTopicWorktree.bind(preparation),
+    prepareQueuedPrompt: preparation.prepareQueuedPrompt.bind(preparation),
+    reportQueuedFailure: preparation.reportQueuedFailure.bind(preparation),
+    uploadDocuments: preparation.uploadDocuments.bind(preparation),
+    listen: async () => { throw new Error('Cancelled task reached host admission'); },
+    listener: () => undefined, sendPrompt: () => { throw new Error('Cancelled task reached submission'); },
+    prepareContent: async (_session, content) => content, scheduleReconnect: () => {},
+    dropListener: () => {}, requestCapacity: async () => {},
+  });
+  try {
+    await worker.drain(pending);
+    const retained = store.promptQueue.first(pending.id)!;
+    assert.equal(retained.content.text, 'Preserve this task');
+    assert.deepEqual(retained.preparation, {automaticWorktree: true, worktreeAttempted: false});
+  } finally { await worker.close(); store.close(); }
+  const rpcConfig = join(directory, 'worktree.yml');
+  await rm(rpcConfig, {force: true});
+  try {
+    await assert.rejects(runtime.worktree(session, 'prepared-worktree', async () => {
+      // Change the executable only at the final RPC boundary, after registry
+      // discovery; otherwise ENOENT there would not cover worktree process spawn.
+      try { await readFile(rpcConfig); }
+      catch (error) {
+        if (error instanceof Error && 'code' in error && error.code === 'ENOENT') return;
+        throw error;
+      }
+      config.omp.executable = join(omp.dataDir, 'missing-omp');
+    }), error =>
+      error instanceof Error && !(error instanceof WorktreePreparationError) &&
+      'code' in error && error.code === 'ENOENT');
+  } finally { config.omp.executable = omp.executable; }
   await runtime.worktree(session, 'prepared-worktree');
   await omp.assertWorktree(session, 'prepared-worktree');
   assert.deepEqual(await runtime.existingBinding(session), original);

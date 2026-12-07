@@ -180,6 +180,13 @@ export class PromptWorker {
         store.promptQueue.markSubmitted(queued.id, submissionId, Date.now() + this.deps.options.config.omp.startupTimeoutMs);
       });
     } catch (error) {
+      // Clear confirmed-unsent provenance even on shutdown cancellation. Native
+      // admission failures are raw; any post-spawn failure is explicitly typed.
+      if (!(error instanceof WorktreePreparationError) && queued.preparation?.worktreeAttempted !== true) {
+        const current = store.promptQueue.first(session.id);
+        if (current?.id === queued.id && current.preparation?.worktreeAttempted)
+          store.promptQueue.replacePreparation(queued.id, {...current.preparation, worktreeAttempted: false});
+      }
       // Maintenance cancellation may interrupt a shared native operation before authorize can observe closure.
       if (error === cancellation || (this.deps.shutdown.aborted && error === this.deps.shutdown.reason)) return;
       if (error instanceof WorktreePreparationError) {
@@ -190,13 +197,6 @@ export class PromptWorker {
         try { await this.deps.reportQueuedFailure(session, error); }
         catch (reportError) { throw new AggregateError([error, reportError], `${error.message}\n${reportError instanceof Error ? reportError.message : String(reportError)}`); }
         return;
-      }
-      // Admission/authorization failures before RPC are safe to attempt again.
-      // The runtime marks every failure after native admission as uncertain.
-      if (queued.preparation?.worktreeAttempted !== true) {
-        const current = store.promptQueue.first(session.id);
-        if (current?.id === queued.id && current.preparation?.worktreeAttempted)
-          store.promptQueue.replacePreparation(queued.id, {...current.preparation, worktreeAttempted: false});
       }
       if (error instanceof PromptPreparationRejectedError) {
         try { await this.deps.reportQueuedFailure(session, error); }
