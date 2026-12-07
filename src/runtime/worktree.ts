@@ -1,14 +1,15 @@
-import { execFile, spawn, type ChildProcess } from 'node:child_process';
+import { execFile, type ChildProcess } from 'node:child_process';
 import { lstatSync, realpathSync } from 'node:fs';
-import { chmod, lstat, realpath } from 'node:fs/promises';
+import { chmod, lstat, realpath, mkdir, readdir } from 'node:fs/promises';
 import path from 'node:path';
 import type { AppConfig, HostBinding, TopicSession } from '../../shared/contracts.js';
 import type { WorktreeTarget } from '../omp.js';
 import { type RegistryHost, type DurableBinding, type ManagedHost, type HostActivity } from './types.js';
 import { privateFile, writeBinding, readHeader } from './files.js';
-import { errno, record } from './values.js';
+import { errno } from './values.js';
 import { childEnvironment } from './environment.js';
 import { acquireHostOwnership } from '../host-ownership.mjs';
+import { createNativeWorktreeCommands } from './worktree-native.js';
 interface WorktreeDependencies {
   readonly config: AppConfig;
   reserveSession(sessionId?: string, beforeMutation?: () => Promise<void>): Promise<{ bind(id: string): void; release(): void }>;
@@ -22,6 +23,7 @@ interface WorktreeDependencies {
   list(deadline: number): Promise<RegistryHost[]>;
   shutdown(id: string, host: ManagedHost, guard?: 'idle' | 'worktree'): Promise<void>;
   prepare(session: TopicSession): Promise<{ dir: string; pin: DurableBinding }>;
+  worktreeBase(cwd: string): Promise<string>;
   validateCwd(cwd: string): Promise<void>;
   readManagedBinding(session: TopicSession): Promise<DurableBinding | undefined>;
   stopIdle(session: TopicSession): Promise<boolean>;
@@ -44,6 +46,7 @@ export interface RuntimeWorktree {
 }
 
 export function createWorktree(deps: WorktreeDependencies): RuntimeWorktree {
+  const { worktreeCli, worktreeRpc } = createNativeWorktreeCommands(deps);
 
   function git(cwd: string, args: string[], missingRepository = false): Promise<string | undefined> {
     const { promise, resolve, reject } = Promise.withResolvers<string | undefined>();
@@ -209,6 +212,58 @@ export function createWorktree(deps: WorktreeDependencies): RuntimeWorktree {
     // only one writer while native /worktree relocates it.
     let mutationStarted = false;
     const operation = Promise.resolve().then(async () => {
+      const sessionDir = path.resolve(deps.config.dataDir, 'sessions', session.id);
+      await beforeMutation?.();
+      await mkdir(sessionDir, { recursive: true, mode: 0o700 });
+      const directory = await lstat(sessionDir);
+      if (!directory.isDirectory() || directory.isSymbolicLink()) throw new Error('Managed session directory is invalid');
+      await beforeMutation?.();
+      await chmod(sessionDir, 0o700);
+      // Inspect real history before prepare can create a header. Header-only and
+      // orphan histories deliberately retain the native history-preserving route.
+      const binding = await deps.readManagedBinding(session);
+      const entries = await readdir(sessionDir);
+      if (!binding && entries.includes('worktree-attempt.json')) {
+        throw new WorktreePreparationError('uncertain', new Error('A previous native worktree attempt requires explicit recovery'));
+      }
+      if (!binding && !entries.some(name => name.endsWith('.jsonl')) && !deps.managed.has(session.id)) {
+        using ownership = await acquireHostOwnership(sessionDir);
+        // Recheck after taking the OS writer fence, not merely after registry lookup.
+        if (await deps.readManagedBinding(session) || (await readdir(sessionDir)).some(name => name.endsWith('.jsonl'))) {
+          throw new Error('Managed history appeared during worktree preparation');
+        }
+        const source = await realpath(session.cwd);
+        await deps.validateCwd(source);
+        const base = await deps.worktreeBase(source);
+        const destination = path.join(base, `telegram-${session.id}`);
+        const name = branch ?? `telegram-${session.id}`;
+        const existingBranch = await git(source, ['for-each-ref', '--format=%(refname)', `refs/heads/${name}`]);
+        if (existingBranch?.split('\n').includes(`refs/heads/${name}`)) {
+          throw new WorktreePreparationError('rejected', new Error(`Branch '${name}' already exists; pick another name.`));
+        }
+        // https://github.com/can1357/oh-my-pi/blob/main/packages/coding-agent/src/cli/worktree-cli.ts
+        await beforeMutation?.();
+        deps.assertActive();
+        if (deps.closed || deps.pending.has(session.id) || deps.managed.has(session.id) ||
+            deps.hostActivity(session.id).busy || deps.hostActivity(session.id).leases) throw new Error('OMP host is busy');
+        // This durable intent precedes native execution: a hook, timeout or crash
+        // may leave a checkout without a binding. Never replay or delete it.
+        await privateFile(path.join(sessionDir, 'worktree-attempt.json'), JSON.stringify({ source, destination, branch: name }), true);
+        mutationStarted = true;
+        const text = await worktreeCli(source, name, destination);
+        const cwd = await realpath(destination);
+        if (cwd !== destination) throw new Error('Native worktree destination identity changed');
+        await deps.validateCwd(cwd);
+        const inventory = await git(source, ['worktree', 'list', '--porcelain', '-z']);
+        if (!inventory?.split('\0').includes(`worktree ${cwd}`)) throw new Error('Native worktree is not registered at the requested destination');
+        await beforeMutation?.();
+        deps.assertActive();
+        if (deps.closed) throw new Error('OMP runtime is stopping');
+        const finalSession = { ...session, cwd };
+        await deps.prepare(finalSession);
+        session.cwd = cwd;
+        return text;
+      }
       const { dir, pin } = await deps.prepare(session);
       const known = deps.managed.get(session.id);
       if (known && known.sessionId !== pin.sessionId) throw new Error('Managed OMP history identity changed');
@@ -276,80 +331,6 @@ export function createWorktree(deps: WorktreeDependencies): RuntimeWorktree {
     finally { deps.stopping.delete(session.id); }
   }
 
-  async function worktreeRpc(config: string, pin: DurableBinding, args: string[], started: () => void, branch?: string): Promise<{ text: string; state: Record<string, unknown> }> {
-    // This temporary process needs no UI, skill, context-file or LSP discovery.
-    // Keep extensions: SDK createAgentSession must register extension providers
-    // before restoring a session model; --no-tools would disable that registration.
-    // https://github.com/can1357/oh-my-pi/blob/main/packages/coding-agent/src/sdk.ts
-    // Model registry discovery remains enabled: native RPC requires a valid model.
-    const child = spawn(deps.config.omp.executable, [
-      ...args, '--mode', 'rpc', '--resume', pin.sessionFile,
-      '--cwd', pin.cwd, '--config', config, '--no-title',
-      '--no-skills', '--no-rules', '--no-context-files', '--no-ui', '--no-lsp',
-    ], { cwd: pin.cwd, env: childEnvironment(), stdio: ['pipe', 'pipe', 'pipe'] });
-    // Node emits spawn only after successful process creation. An error without
-    // spawn (ENOENT/EAGAIN) proves no native command executed and is retryable.
-    child.once('spawn', started);
-    deps.skillProcesses.add(child);
-    let buffer = '';
-    let diagnostics = '';
-    const outputs: string[] = [];
-    let state: Record<string, unknown> | undefined;
-    let failure: Error | undefined;
-    const { promise: completion, resolve, reject } = Promise.withResolvers<void>();
-    const timer = setTimeout(() => {
-      failure = new Error('OMP worktree command timed out');
-      child.kill('SIGKILL');
-    }, deps.config.omp.startupTimeoutMs);
-    child.once('error', error => { failure = error; });
-    child.stderr.setEncoding('utf8');
-    child.stderr.on('data', part => { diagnostics += part; });
-    child.stdout.setEncoding('utf8');
-    child.stdout.on('data', part => {
-      buffer += part;
-      let newline: number;
-      while ((newline = buffer.indexOf('\n')) >= 0) {
-        const line = buffer.slice(0, newline);
-        buffer = buffer.slice(newline + 1);
-        if (!line.trim()) continue;
-        try {
-          const frame = JSON.parse(line) as Record<string, unknown>;
-          if (frame.type === 'command_output' && typeof frame.text === 'string') outputs.push(frame.text);
-          if (frame.type !== 'response') continue;
-          if (frame.success !== true) throw new Error(typeof frame.error === 'string' ? frame.error : 'OMP worktree RPC failed');
-          if (frame.id === 'worktree') {
-            if (!record(frame.data) || frame.data.agentInvoked !== false) throw new Error('OMP worktree unexpectedly invoked an agent');
-            child.stdin.write(`${JSON.stringify({ id: 'state', type: 'get_state' })}\n`);
-          } else if (frame.id === 'state') {
-            if (!record(frame.data)) throw new Error('Invalid OMP worktree state');
-            state = frame.data;
-            child.stdin.end();
-          }
-        } catch (error) {
-          failure = error instanceof Error ? error : new Error(String(error));
-          child.stdin.end();
-        }
-      }
-    });
-    child.once('close', code => {
-      clearTimeout(timer);
-      if (failure) {
-        const text = outputs.join('\n') || diagnostics;
-        if (text && !failure.message.includes(text)) failure.message += `\n${text}`;
-        reject(failure);
-      }
-      else if (code !== 0 || !state) reject(new Error(outputs.join('\n') || diagnostics || 'OMP worktree RPC exited without session state'));
-      else resolve();
-    });
-    child.stdin.on('error', error => { failure ??= error; });
-    child.stdin.write(`${JSON.stringify({ id: 'worktree', type: 'prompt', message: `/worktree${branch ? ` ${branch}` : ''}` })}\n`);
-    try {
-      await completion;
-      return { text: outputs.join('\n'), state: state! };
-    } finally {
-      deps.skillProcesses.delete(child);
-    }
-  }
 
   async function topicTitleStatus(session: TopicSession): Promise<{ worktree: boolean; branch?: string }> {
     let cwd = session.cwd;

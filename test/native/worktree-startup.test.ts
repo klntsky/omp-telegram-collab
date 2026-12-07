@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
-import { readFile, rm, writeFile } from 'node:fs/promises';
+import { mkdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import test, { type TestContext } from 'node:test';
 import { Bot } from 'grammy';
@@ -62,6 +62,12 @@ test('worktree preparation excludes concurrent writers and releases its admissio
     name: 'Dormant worktree', runtime: { kind: 'managed' }, status: 'open', createdAt: Date.now(),
   };
   cleanup.push(async () => { try { await runtime.kill(session); } finally { await runtime.close(); } });
+  // This test exercises the existing-history route, including header-only sessions.
+  const initialDirectory = join(omp.dataDir, 'sessions', session.id);
+  await mkdir(initialDirectory, { recursive: true });
+  await writeFile(join(initialDirectory, 'history.jsonl'), `${JSON.stringify({
+    type: 'session', version: 3, id: randomUUID(), timestamp: new Date().toISOString(), cwd: session.cwd,
+  })}\n`);
   const entered = Promise.withResolvers<void>();
   const resume = Promise.withResolvers<void>();
   const diagnostic = new Error('Native worktree authorization revoked before relocation');
@@ -183,4 +189,61 @@ test('worktree preparation excludes concurrent writers and releases its admissio
   await omp.assertWorktree(session, 'prepared-worktree');
   const binding = await runtime.ensure(session);
   assert.equal(binding.sessionId, original.sessionId);
+});
+
+// Permanent native protocol regression: an unbound topic must create its checkout
+// without discovering providers, loading extensions or launching an agent.
+test('fresh worktree creates native history only in its final directory without model discovery', { timeout: 60000 }, async t => {
+  const omp = await setupOmpEnvironment(t, { scenarios: [] });
+  const extension = join(omp.dataDir, 'must-not-load.mjs');
+  await writeFile(extension, 'throw new Error("fresh worktree loaded agent extension");');
+  const config = emptyConfig(join(omp.dataDir, 'fresh-config.yaml'));
+  config.dataDir = omp.dataDir;
+  config.instances = [{ id: 1, defaultDir: omp.workspace, chats: [] }];
+  config.omp = {
+    executable: omp.executable,
+    args: [...omp.args.filter(arg => arg !== '--no-extensions'), '--model', 'nonexistent-provider/nonexistent-model', '--extension', extension],
+    maxSessions: 1, startupTimeoutMs: 30000,
+  };
+  const runtime = new OmpRuntime(config);
+  writeConfig(config);
+  t.after(() => runtime.close());
+  const session: TopicSession = {
+    id: randomUUID(), instanceId: 1, botId: 1, chatId: 1, threadId: 1, cwd: omp.workspace,
+    name: 'Fresh native worktree', runtime: { kind: 'managed' }, status: 'open', createdAt: Date.now(),
+  };
+  const denied = new Error('Fresh worktree authorization denied');
+  await assert.rejects(runtime.worktree(session, 'fresh-native', async () => { throw denied; }), error => error === denied);
+  assert.equal(await runtime.existingBinding(session), undefined);
+  await assert.rejects(runtime.worktree(session, 'main'), error => error instanceof WorktreePreparationError && error.outcome === 'rejected');
+  assert.equal(session.cwd, omp.workspace);
+  assert.equal(await runtime.existingBinding(session), undefined);
+  const orphan = { ...session, id: randomUUID() };
+  const orphanDirectory = join(omp.dataDir, 'sessions', orphan.id);
+  await mkdir(orphanDirectory, { recursive: true });
+  const orphanBytes = '{"type":"session","id":"orphan","cwd":"do-not-rewrite"}\n';
+  await writeFile(join(orphanDirectory, 'unbound.jsonl'), orphanBytes);
+  await assert.rejects(runtime.worktree(orphan, 'orphan-must-not-create'), /Unpinned managed histories require explicit recovery/);
+  assert.equal(await readFile(join(orphanDirectory, 'unbound.jsonl'), 'utf8'), orphanBytes);
+  await runtime.worktree(session, `fresh-native-${session.id}`);
+  assert.notEqual(session.cwd, omp.workspace);
+  assert.equal(session.cwd.split('/').at(-1), `telegram-${session.id}`);
+  const binding = await runtime.existingBinding(session);
+  assert.ok(binding);
+  const pin = JSON.parse(await readFile(join(omp.dataDir, 'sessions', session.id, 'binding.json'), 'utf8'));
+  const header = JSON.parse((await readFile(pin.sessionFile, 'utf8')).trim());
+  assert.equal(header.cwd, session.cwd);
+  assert.equal(header.id, pin.sessionId);
+  // Permanent uncertain-side-effect regression: a failed native hook leaves its
+  // registered checkout intact and durable intent prevents accidental replay.
+  const hookLog = join(omp.dataDir, 'post-checkout.log');
+  await writeFile(join(omp.workspace, '.git', 'hooks', 'post-checkout'), `#!/bin/sh\nprintf 'hook\\n' >> '${hookLog}'\nexit 9\n`, { mode: 0o700 });
+  const failed = { ...session, id: randomUUID(), cwd: omp.workspace };
+  await assert.rejects(runtime.worktree(failed, `hook-failure-${failed.id}`), error => error instanceof WorktreePreparationError && error.outcome === 'uncertain');
+  const attempt = JSON.parse(await readFile(join(omp.dataDir, 'sessions', failed.id, 'worktree-attempt.json'), 'utf8'));
+  const registered = await omp.git(omp.workspace, 'worktree', 'list', '--porcelain');
+  assert.ok(registered.includes(`worktree ${attempt.destination}\n`));
+  await assert.rejects(runtime.worktree(failed, `hook-failure-${failed.id}`), error => error instanceof WorktreePreparationError && error.outcome === 'uncertain');
+  assert.equal(await readFile(hookLog, 'utf8'), 'hook\n');
+  assert.equal(await runtime.existingBinding(failed), undefined);
 });
