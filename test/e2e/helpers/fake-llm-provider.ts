@@ -69,7 +69,9 @@ export async function startFakeLlmProvider(options: {
     if (request.method === 'GET' && request.url === '/v1/models') {
       options.log('fake-llm-request', { ...metadata, body: rawBody });
       if (rawBody !== '') throw new Error('Fake LLM protocol error: model catalog request must have no body');
-      response.writeHead(200, { 'content-type': 'application/json' });
+      // Discovery subprocesses exit after probing; close their idle HTTP sockets
+      // here so process teardown cannot reset a pooled connection as a test failure.
+      response.writeHead(200, { 'content-type': 'application/json', connection: 'close' });
       response.end(JSON.stringify({
         object: 'list',
         data: ['e2e-model', 'e2e-alternate'].map(id => ({ id, object: 'model', created: 0, owned_by: 'e2e' })),
@@ -82,7 +84,7 @@ export async function startFakeLlmProvider(options: {
     if (request.method === 'GET' && ['/', '/.well-known/serviceinfo', '/live', '/v1/cluster/auth', '/v1/system/info', '/version'].includes(request.url ?? '')) {
       options.log('fake-llm-request', { ...metadata, body: rawBody });
       if (rawBody !== '') throw new Error('Fake LLM protocol error: endpoint probe must have no body');
-      response.writeHead(404, { 'content-type': 'application/json' });
+      response.writeHead(404, { 'content-type': 'application/json', connection: 'close' });
       response.end(JSON.stringify({ error: { message: 'Not found', type: 'invalid_request_error' } }));
       return;
     }
