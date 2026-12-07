@@ -4,34 +4,35 @@ import type { AppConfig } from '../../shared/contracts.js';
 import type { DurableBinding } from './types.js';
 import { childEnvironment } from './environment.js';
 import { record } from './values.js';
+import { ompArguments } from './arguments.js';
 
 // Own native worktree process protocols and their entire bounded lifetime.
 export function createNativeWorktreeCommands(deps: {
   config: AppConfig;
   skillProcesses: Set<ChildProcess>;
 }) {
-  async function worktreeCli(cwd: string, branch: string, destination: string): Promise<string> {
+  async function worktreeCli(cwd: string, branch: string, destination: string, started: () => void): Promise<string> {
     const args: string[] = [];
     const env = childEnvironment();
     const configs = env.PI_CONFIG_FILES ? [env.PI_CONFIG_FILES] : [];
-    for (let index = 0; index < deps.config.omp.args.length; index++) {
-      const value = deps.config.omp.args[index]!;
-      if (value === '--alias' || value.startsWith('--alias=')) throw new Error('OMP --alias is not supported for worktree creation');
-      if (value === '--profile') args.push(value, deps.config.omp.args[++index]!);
-      else if (value.startsWith('--profile=')) args.push(value);
-      else if (value === '--config') configs.push(deps.config.omp.args[++index]!);
-      else if (value.startsWith('--config=')) configs.push(value.slice('--config='.length));
+    for (const arg of ompArguments(deps.config.omp.args)) {
+      if (arg.flag === '--alias') throw new Error('OMP --alias is not supported for worktree creation');
+      if (arg.flag !== '--profile' && arg.flag !== '--config') continue;
+      if (!arg.value) throw new Error(`OMP ${arg.flag} requires a value for worktree creation`);
+      if (arg.flag === '--profile') args.push(...arg.args);
+      else configs.push(arg.value);
     }
     if (configs.length) env.PI_CONFIG_FILES = configs.join(path.delimiter);
     args.push('worktree', 'add', '-b', branch, destination);
     const { promise, resolve, reject } = Promise.withResolvers<string>();
     const child = execFile(deps.config.omp.executable, args, {
       cwd, env, timeout: deps.config.omp.startupTimeoutMs, killSignal: 'SIGKILL', maxBuffer: 1024 * 1024,
-    }, (error, stdout, stderr) => {
+    }, (error, stdout) => {
       deps.skillProcesses.delete(child);
-      if (error) reject(new Error(stderr || stdout || error.message, { cause: error }));
+      if (error) reject(error);
       else resolve(stdout.trim());
     });
+    child.once('spawn', started);
     deps.skillProcesses.add(child);
     return await promise;
   }

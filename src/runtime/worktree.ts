@@ -1,6 +1,6 @@
 import { execFile, type ChildProcess } from 'node:child_process';
 import { lstatSync, realpathSync } from 'node:fs';
-import { chmod, lstat, realpath, mkdir, readdir } from 'node:fs/promises';
+import { chmod, lstat, realpath, mkdir, readdir, unlink } from 'node:fs/promises';
 import path from 'node:path';
 import type { AppConfig, HostBinding, TopicSession } from '../../shared/contracts.js';
 import type { WorktreeTarget } from '../omp.js';
@@ -246,16 +246,39 @@ export function createWorktree(deps: WorktreeDependencies): RuntimeWorktree {
         deps.assertActive();
         if (deps.closed || deps.pending.has(session.id) || deps.managed.has(session.id) ||
             deps.hostActivity(session.id).busy || deps.hostActivity(session.id).leases) throw new Error('OMP host is busy');
+        await mkdir(base, { recursive: true });
+        const canonicalBase = await realpath(base);
+        const baseIdentity = await lstat(canonicalBase);
+        const canonicalDestination = path.join(canonicalBase, path.basename(destination));
+        await beforeMutation?.();
+        deps.assertActive();
+        if (deps.closed) throw new Error('OMP runtime is stopping');
         // This durable intent precedes native execution: a hook, timeout or crash
         // may leave a checkout without a binding. Never replay or delete it.
-        await privateFile(path.join(sessionDir, 'worktree-attempt.json'), JSON.stringify({ source, destination, branch: name }), true);
-        mutationStarted = true;
-        const text = await worktreeCli(source, name, destination);
+        const attemptFile = path.join(sessionDir, 'worktree-attempt.json');
+        await privateFile(attemptFile, JSON.stringify({ source, destination, branch: name }), true);
+        let text: string;
+        try {
+          text = await worktreeCli(source, name, destination, () => { mutationStarted = true; });
+        } catch (error) {
+          // Only a confirmed-unsent command may discard our own exclusive intent.
+          // Successful spawn, hooks and timeouts can all leave native side effects.
+          if (!mutationStarted) await unlink(attemptFile);
+          throw error;
+        }
+        const destinationIdentity = await lstat(destination);
+        const currentBase = await lstat(await realpath(base));
         const cwd = await realpath(destination);
-        if (cwd !== destination) throw new Error('Native worktree destination identity changed');
+        if (!destinationIdentity.isDirectory() || destinationIdentity.isSymbolicLink() ||
+            cwd !== canonicalDestination || currentBase.dev !== baseIdentity.dev || currentBase.ino !== baseIdentity.ino) {
+          throw new Error('Native worktree destination identity changed');
+        }
         await deps.validateCwd(cwd);
         const inventory = await git(source, ['worktree', 'list', '--porcelain', '-z']);
-        if (!inventory?.split('\0').includes(`worktree ${cwd}`)) throw new Error('Native worktree is not registered at the requested destination');
+        const registered = inventory?.split('\0');
+        if (!registered?.includes(`worktree ${cwd}`) && !registered?.includes(`worktree ${destination}`)) {
+          throw new Error('Native worktree is not registered at the requested destination');
+        }
         await beforeMutation?.();
         deps.assertActive();
         if (deps.closed) throw new Error('OMP runtime is stopping');

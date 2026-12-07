@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
-import { mkdir, readFile, rm, writeFile } from 'node:fs/promises';
+import { lstat, mkdir, readFile, realpath, rm, symlink, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import test, { type TestContext } from 'node:test';
 import { Bot } from 'grammy';
@@ -234,6 +234,33 @@ test('fresh worktree creates native history only in its final directory without 
   const header = JSON.parse((await readFile(pin.sessionFile, 'utf8')).trim());
   assert.equal(header.cwd, session.cwd);
   assert.equal(header.id, pin.sessionId);
+  // Permanent native regressions: no-spawn errors remain retryable, and a native
+  // base alias is supported without accepting a substituted destination symlink.
+  const settings = JSON.parse(await readFile(omp.agentConfigPath, 'utf8'));
+  const retryBase = join(omp.dataDir, 'retry-native-base');
+  await writeFile(omp.agentConfigPath, JSON.stringify({ ...settings, worktree: { base: retryBase } }));
+  const retry = { ...session, id: randomUUID(), cwd: omp.workspace };
+  await assert.rejects(runtime.worktree(retry, `retry-${retry.id}`, async () => {
+    try { await lstat(retryBase); }
+    catch (error) {
+      if (error instanceof Error && 'code' in error && error.code === 'ENOENT') return;
+      throw error;
+    }
+    config.omp.executable = join(omp.dataDir, 'missing-native-executable');
+  }), error => error instanceof Error && !(error instanceof WorktreePreparationError) && 'code' in error && error.code === 'ENOENT');
+  config.omp.executable = omp.executable;
+  await assert.rejects(readFile(join(omp.dataDir, 'sessions', retry.id, 'worktree-attempt.json')), { code: 'ENOENT' });
+  await runtime.worktree(retry, `retry-${retry.id}`);
+  assert.ok(await runtime.existingBinding(retry));
+  const alias = join(omp.dataDir, 'native-base-alias');
+  await symlink(retryBase, alias, 'dir');
+  await writeFile(omp.agentConfigPath, JSON.stringify({ ...settings, worktree: { base: alias } }));
+  const aliased = { ...session, id: randomUUID(), cwd: omp.workspace };
+  // Native Git creation canonicalizes its result:
+  // https://github.com/can1357/oh-my-pi/blob/main/packages/coding-agent/src/worktree/git.ts
+  await runtime.worktree(aliased, `aliased-${aliased.id}`);
+  assert.equal(aliased.cwd, join(retryBase, `telegram-${aliased.id}`));
+  assert.ok(await runtime.existingBinding(aliased));
   // Permanent uncertain-side-effect regression: a failed native hook leaves its
   // registered checkout intact and durable intent prevents accidental replay.
   const hookLog = join(omp.dataDir, 'post-checkout.log');
@@ -242,7 +269,7 @@ test('fresh worktree creates native history only in its final directory without 
   await assert.rejects(runtime.worktree(failed, `hook-failure-${failed.id}`), error => error instanceof WorktreePreparationError && error.outcome === 'uncertain');
   const attempt = JSON.parse(await readFile(join(omp.dataDir, 'sessions', failed.id, 'worktree-attempt.json'), 'utf8'));
   const registered = await omp.git(omp.workspace, 'worktree', 'list', '--porcelain');
-  assert.ok(registered.includes(`worktree ${attempt.destination}\n`));
+  assert.ok(registered.includes(`worktree ${attempt.destination}\n`) || registered.includes(`worktree ${await realpath(attempt.destination)}\n`));
   await assert.rejects(runtime.worktree(failed, `hook-failure-${failed.id}`), error => error instanceof WorktreePreparationError && error.outcome === 'uncertain');
   assert.equal(await readFile(hookLog, 'utf8'), 'hook\n');
   assert.equal(await runtime.existingBinding(failed), undefined);
