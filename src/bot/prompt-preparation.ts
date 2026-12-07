@@ -12,6 +12,7 @@ import { sendTo } from '../telegram-destination.js';
 import { codeHtml } from '../telegram-html.js';
 import { topicDestination, type TopicDestination } from '../../shared/topic-destination.js';
 import { PromptPreparationRejectedError } from './types.js';
+import { WorktreePreparationError } from '../runtime/worktree.js';
 
 export interface PromptPreparationDependencies {
   options: Pick<BotOptions, 'config' | 'store' | 'runtime'>;
@@ -83,7 +84,7 @@ export class PromptPreparation {
       if (!(await this.deps.currentAdmin(authority))) throw new Error('Prompt preparations require a group administrator.');
     }, (text, code) => this.deps.replyPresetText(ctx, text, code));
   }
-  async prepareQueuedPrompt(session: TopicSession, extensions: readonly PromptExtension[], authorize: () => Promise<void>, checkpoint: (remaining: PromptExtension[], preset?: string) => void, preset?: string): Promise<void> {
+  async prepareQueuedPrompt(session: TopicSession, extensions: readonly PromptExtension[], authorize: () => Promise<void>, checkpoint: (remaining: PromptExtension[], preset?: string, worktreeAttempted?: boolean) => void, preset?: string): Promise<void> {
     const requested = extensions.flatMap(extension => extension.kind === 'model-preset' && extension.name !== undefined ? [extension.name] : []);
     if (preset !== undefined) requested.push(preset);
     if (requested.length) {
@@ -99,7 +100,7 @@ export class PromptPreparation {
   async reportQueuedFailure(session: TopicSession, error: Error): Promise<void> {
     await sendTo(this.deps.bot.api, topicDestination(session.chatId, session.threadId), codeHtml(error.message), { parse_mode: 'HTML' });
   }
-  private async prepareAuthorizedPrompt(session: TopicSession, extensions: readonly PromptExtension[], authorize: () => Promise<void>, report: (text: string, code?: boolean) => Promise<unknown>, checkpoint?: (remaining: PromptExtension[], preset?: string) => void, queuedPreset?: string): Promise<void> {
+  private async prepareAuthorizedPrompt(session: TopicSession, extensions: readonly PromptExtension[], authorize: () => Promise<void>, report: (text: string, code?: boolean) => Promise<unknown>, checkpoint?: (remaining: PromptExtension[], preset?: string, worktreeAttempted?: boolean) => void, queuedPreset?: string): Promise<void> {
     if (extensions.some(extension => extension.kind === 'model-preset' && extension.name === undefined))
       throw new Error('Choose a model preset before preparing the prompt.');
     const generation = this.deps.options.store.getSessionGeneration(session.id);
@@ -136,17 +137,24 @@ export class PromptPreparation {
       checkSession();
       if (extension.kind === 'worktree') {
         let text: string;
+        let completed = false;
         try {
+          checkpoint?.(extensions.slice(index), selectedPreset, true);
           text = await this.deps.options.runtime.worktree(session, undefined, authorize);
+          completed = true;
           this.deps.options.store.setSessionCwd(session.id, session.cwd);
+          // Publish the queue checkpoint while the completed effect still has an
+          // owner; a storage failure here must never become a safe native retry.
+          checkpoint?.([
+            ...(selectedPreset === undefined ? [] : [{kind: 'model-preset' as const, name: selectedPreset}]),
+            ...extensions.slice(index + 1),
+          ], selectedPreset);
+        } catch (error) {
+          if (!completed) throw error;
+          throw new WorktreePreparationError('uncertain', error instanceof Error ? error : new Error(String(error)));
         } finally {
           this.deps.dropListener(session.id);
         }
-        // A later preset or delivery failure must not replay the completed native worktree switch.
-        checkpoint?.([
-          ...(selectedPreset === undefined ? [] : [{kind: 'model-preset' as const, name: selectedPreset}]),
-          ...extensions.slice(index + 1),
-        ], selectedPreset);
         await report(`🌳 ${text}`, true);
         if (selectedPreset !== undefined) await applyPreset(selectedPreset, () => checkpoint?.(extensions.slice(index + 1), selectedPreset));
       } else {
@@ -163,6 +171,9 @@ export class PromptPreparation {
     await this.deps.options.runtime.worktree(session, `t.me/c/${String(session.chatId).replace(/^-100/, '')}/${session.threadId}`, beforeMutation);
     // Native worktree already guarded its mutations; checkpoint its completed effect
     // before another permission lookup can fail and cause recovery to replay it.
-    this.deps.options.store.setSessionCwd(session.id, session.cwd);
+    try { this.deps.options.store.setSessionCwd(session.id, session.cwd); }
+    catch (error) {
+      throw new WorktreePreparationError('uncertain', error instanceof Error ? error : new Error(String(error)));
+    }
   }
 }

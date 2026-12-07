@@ -28,6 +28,13 @@ interface WorktreeDependencies {
   readonly skillProcesses: Set<ChildProcess>;
 }
 
+export class WorktreePreparationError extends Error {
+  constructor(readonly outcome: 'rejected' | 'uncertain', cause: Error) {
+    super(cause.message, { cause });
+    this.name = 'WorktreePreparationError';
+  }
+}
+
 // This owner keeps the complete worktree transaction and its cleanup together.
 export interface RuntimeWorktree {
   worktree(session: TopicSession, branch?: string, beforeMutation?: () => Promise<void>): Promise<string>;
@@ -200,6 +207,7 @@ export function createWorktree(deps: WorktreeDependencies): RuntimeWorktree {
     if (!/^[A-Za-z0-9_-]{1,128}$/.test(session.id)) throw new Error('Invalid managed session identifier');
     // Fence before the first await: even a dormant session's history must have
     // only one writer while native /worktree relocates it.
+    let mutationStarted = false;
     const operation = Promise.resolve().then(async () => {
       const { dir, pin } = await deps.prepare(session);
       const known = deps.managed.get(session.id);
@@ -232,6 +240,7 @@ export function createWorktree(deps: WorktreeDependencies): RuntimeWorktree {
       await beforeMutation?.();
       deps.assertActive();
       if (deps.closed) throw new Error('OMP runtime is stopping');
+      mutationStarted = true;
       const result = await worktreeRpc(config, pin, launch.args, branch);
       const state = result.state;
       if (state.sessionId !== pin.sessionId || typeof state.sessionFile !== 'string') {
@@ -247,11 +256,22 @@ export function createWorktree(deps: WorktreeDependencies): RuntimeWorktree {
       await beforeMutation?.();
       await writeBinding(dir, { ...pin, cwd, sessionFile });
       session.cwd = cwd;
-      if (cwd === pin.cwd) throw new Error(result.text || 'OMP worktree command did not move the session');
+      if (cwd === pin.cwd) {
+        // createSessionWorktree rejects an existing branch before calling the backend:
+        // https://github.com/can1357/oh-my-pi/blob/main/packages/coding-agent/src/session/session-worktree.ts
+        // Other command output is not proof that creation had no side effects.
+        const text = result.text || 'OMP worktree command did not move the session';
+        const rejected = branch !== undefined && text === `Worktree creation failed: Branch '${branch}' already exists; pick another name.`;
+        throw new WorktreePreparationError(rejected ? 'rejected' : 'uncertain', new Error(text));
+      }
       return result.text;
     });
     deps.stopping.set(session.id, operation.then(() => undefined, () => undefined));
     try { return await operation; }
+    catch (error) {
+      if (!mutationStarted || error instanceof WorktreePreparationError) throw error;
+      throw new WorktreePreparationError('uncertain', error instanceof Error ? error : new Error(String(error)));
+    }
     finally { deps.stopping.delete(session.id); }
   }
 
@@ -316,6 +336,10 @@ export function createWorktree(deps: WorktreeDependencies): RuntimeWorktree {
     try {
       await completion;
       return { text: outputs.join('\n'), state: state! };
+    } catch (error) {
+      // Once RPC starts, a timeout/transport failure can follow branch creation.
+      // Retrying the command would replay an ambiguously applied mutation.
+      throw new WorktreePreparationError('uncertain', error instanceof Error ? error : new Error(String(error)));
     } finally {
       deps.skillProcesses.delete(child);
     }

@@ -10,12 +10,14 @@ import { emptyConfig, writeConfig } from '../../src/config.js';
 import { OmpRuntime } from '../../src/runtime.js';
 import { hostLifecyclePath, hostSupervisorPath } from '../../src/host-assets.js';
 import { SessionRetiringError } from '../../src/runtime/types.js';
+import { WorktreePreparationError } from '../../src/runtime/worktree.js';
 import { bounded, waitUntil } from '../e2e/helpers/async.js';
 import { setupOmpEnvironment } from '../e2e/helpers/omp-environment.js';
 
 // Permanent: relocation must exclude concurrent admission and an unpublished
 // supervisor holding history ownership; authorization refusal must release its
-// admission fence. Published-host retirement tests cannot expose that startup race.
+// admission fence. A native branch collision must be distinguished from ambiguous
+// relocation failures without changing the rejected session's binding.
 test('worktree preparation excludes concurrent writers and releases its admission fence after authorization failure', { timeout: 120000 }, async t => {
   const cleanup: Array<() => unknown | Promise<unknown>> = [];
   t.after(async () => {
@@ -97,6 +99,11 @@ test('worktree preparation excludes concurrent writers and releases its admissio
   await omp.assertWorktree(session, 'prepared-worktree');
   assert.deepEqual(await runtime.existingBinding(session), original);
   assert.equal(await runtime.isRunning(session), false);
+  const collision = {...session, id: randomUUID().replaceAll('-', ''), cwd: omp.workspace};
+  await assert.rejects(runtime.worktree(collision, 'prepared-worktree'), error =>
+    error instanceof WorktreePreparationError && error.outcome === 'rejected');
+  assert.equal(collision.cwd, omp.workspace);
+  await omp.assertWorktree(session, 'prepared-worktree');
   const binding = await runtime.ensure(session);
   assert.equal(binding.sessionId, original.sessionId);
 });

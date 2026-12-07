@@ -49,6 +49,8 @@ test('session preparation persists across readers until bot-scoped recovery deta
   } finally { await rm(directory, { recursive: true, force: true }); }
 });
 
+// Permanent: restart must retain native-attempt provenance alongside pending
+// attachments, so recovery cannot replay a possibly applied worktree mutation.
 test('pending document preparation checkpoints survive reopen on the same queue item', async () => {
   const directory = await mkdtemp(join(tmpdir(), 'queued-document-'));
   const filename = join(directory, 'store.sqlite');
@@ -62,7 +64,7 @@ test('pending document preparation checkpoints survive reopen on the same queue 
         prompt: { messageId: 90, userId: 7, authorityUserId: 8, content, preparation: { automaticWorktree: true, extensions: [{kind:'worktree'}] } },
       }).id;
       promptId = original.promptQueue.first(id)!.id;
-      original.promptQueue.replacePreparation(promptId, { automaticWorktree: false, extensions: [] });
+      original.promptQueue.replacePreparation(promptId, { automaticWorktree: true, worktreeAttempted: true, extensions: [] });
     } finally { original.close(); }
     const reopened = new Store(filename);
     try {
@@ -70,7 +72,8 @@ test('pending document preparation checkpoints survive reopen on the same queue 
       assert.equal(queued.id, promptId!);
       assert.equal(queued.authorityUserId, 8);
       assert.deepEqual(queued.content, content);
-      assert.deepEqual(queued.preparation, { automaticWorktree: false, extensions: [] });
+      assert.deepEqual(queued.preparation, { automaticWorktree: true, worktreeAttempted: true, extensions: [] });
+      reopened.promptQueue.replacePreparation(queued.id, { automaticWorktree: false, worktreeAttempted: false, extensions: [] });
       const prepared = { text: `${content.text}\n\nDocument saved to /project/pending-upload.txt` };
       reopened.promptQueue.replaceContent(queued.id, prepared);
       assert.deepEqual(reopened.promptQueue.first(id!)?.content, prepared);
