@@ -9,6 +9,7 @@ import { readReplyHistory } from '../../../src/bot/reply-history.js';
 import { setupCollaborationTest } from '../helpers/collaboration-fixture.js';
 import { createManagedTopic, enrollForum, waitForBackgroundCompletion } from '../helpers/telegram-actions.js';
 import { createWriteTask, writeScenario } from '../helpers/model-tasks.js';
+import { telegramTestTimeouts } from '../../../scripts/lib/telegram-test-deadline.js';
 
 const replyCall = z.object({
   method: z.literal('sendRichMessage'),
@@ -20,7 +21,7 @@ export function registerReplyBaselineRecovery(): void {
   // Permanent: A baseline DB failure must retry even when native history size and mtime
   // stay unchanged; otherwise later output can be silently swallowed as historical.
   // Unlike outbound-delivery recovery, this proves capture retries without a welcome or cooldown.
-  test('unchanged native history retries a failed baseline before delivering new output', { timeout: 480000 }, async t => {
+  test('unchanged native history retries a failed baseline before delivering new output', { timeout: telegramTestTimeouts.provision + 480000 }, async t => {
     const initial = createWriteTask('baseline-historical');
     const subsequent = createWriteTask('baseline-new-output');
     const app = await setupCollaborationTest(t, { scenarios: [writeScenario(initial), writeScenario(subsequent)] });

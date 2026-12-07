@@ -6,6 +6,7 @@ import { setupCollaborationTest } from '../helpers/collaboration-fixture.js';
 import { bounded } from '../helpers/async.js';
 import { createManagedTopic, enrollForum } from '../helpers/telegram-actions.js';
 import { completeWriteTask, createWriteTask, writeScenario } from '../helpers/model-tasks.js';
+import { telegramTestTimeouts } from '../../../scripts/lib/telegram-test-deadline.js';
 
 const delivered = z.object({
   method: z.literal('sendRichMessage'),
@@ -17,7 +18,7 @@ export function registerReplyReceiptRecovery(): void {
   // Permanent: Losing the live prompt receipt must not lose the Telegram reply origin.
   // Actual native history must recover both anchors and the delivered reply relationship
   // before reconnect, independently of baseline persistence or outbound chunk retries.
-  test('history recovery correlates a prompt receipt missed before ingestion to the originating Telegram message', { timeout: 240000 }, async t => {
+  test('history recovery correlates a prompt receipt missed before ingestion to the originating Telegram message', { timeout: telegramTestTimeouts.provision + 240000 }, async t => {
     const task = createWriteTask('reply-missed-receipt');
     const model = Promise.withResolvers<void>();
     let resume: (() => void) | undefined;
