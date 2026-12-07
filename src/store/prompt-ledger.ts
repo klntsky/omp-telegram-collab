@@ -180,7 +180,11 @@ export class PromptLedger {
   recordMessageAnchor(sessionId: string, chatId: number, messageId: number, anchor: MessageAnchor): void {
     const previous = this.getMessageAnchor(sessionId, anchor.ompSessionId, chatId, messageId);
     if (previous) {
-      if (previous.entryId !== anchor.entryId || previous.parentEntryId !== anchor.parentEntryId ||
+      // Collab omits internal entries and reparents visible ones, so a receipt
+      // recovered from durable history may have a different parent for the same ID.
+      // Preserve the first parent as provenance, not as part of anchor identity.
+      // https://github.com/klntsky/oh-my-pi/blob/b5ec5e33a5e4b9217ee8b5210e20de0abbbf4956/packages/coding-agent/src/collab/host.ts
+      if (previous.entryId !== anchor.entryId ||
           previous.kind !== anchor.kind || previous.partIndex !== anchor.partIndex)
         throw new Error(`Conflicting message anchor for session ${sessionId}, OMP session ${anchor.ompSessionId}, chat ${chatId}, message ${messageId}`);
       return;

@@ -56,13 +56,16 @@ export function registerReplyReceiptRecovery(): void {
     model.resolve();
     let assistantId: string | undefined;
     let assistantParent: string | null | undefined;
+    let promptParent: string | null | undefined;
     await app.waitForCondition(async () => {
       const entries = await readReplyHistory(source);
+      const durablePrompt = entries.find(entry => entry.id === prompt.id);
       const answer = entries.findLast(entry => entry.type === 'message' && entry.message.role === 'assistant' &&
         entry.message.content.some(part => part.type === 'text' && part.text.trim().length > 0));
-      if (!answer) return false;
+      if (!answer || !durablePrompt) return false;
       assistantId = answer.id;
       assistantParent = answer.parentId;
+      promptParent = durablePrompt.parentId;
       return true;
     });
     // Keep reconnect gated until history recovery has actually sent the final native entry.
@@ -83,7 +86,8 @@ export function registerReplyReceiptRecovery(): void {
     const promptAnchor = app.store.getMessageAnchor(session.id, binding.sessionId, session.chatId, sent.id);
     assert.equal(promptAnchor?.kind, 'collab-prompt');
     assert.equal(promptAnchor?.entryId, prompt.id);
-    assert.equal(promptAnchor?.parentEntryId, prompt.parentId);
+    // Recovery reads durable parents, not Collab's projection over visible entries.
+    assert.equal(promptAnchor?.parentEntryId, promptParent);
     const assistantAnchor = app.store.getMessageAnchor(session.id, binding.sessionId, session.chatId, reply.id);
     assert.equal(assistantAnchor?.kind, 'assistant');
     assert.equal(assistantAnchor?.entryId, assistantId);
