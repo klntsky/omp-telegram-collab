@@ -2,7 +2,8 @@ import { randomUUID } from 'node:crypto';
 import { chmod, cp, lstat, mkdir, mkdtemp, readFile, readdir, realpath, rename, rm } from 'node:fs/promises';
 import path from 'node:path';
 import type { AppConfig, HostBinding, TopicSession } from '../../shared/contracts.js';
-import { type ForkTarget, type RegistryHost, type DurableBinding, type ManagedHost, type HostActivity } from './types.js';
+import { type RegistryHost, type DurableBinding, type ManagedHost, type HostActivity } from './types.js';
+import type { ForkTarget } from '../omp.js';
 import { privateFile, writeBinding, readHeader } from './files.js';
 import { record, errno } from './values.js';
 interface ForkDependencies {
@@ -125,11 +126,9 @@ export function createFork(deps: ForkDependencies): RuntimeFork {
         }
         if (target) {
           const selected = branch.find(entry => entry.id === target.entryId);
-          // Collab parents describe the replicated history, which omits internal entries.
-          // Durable lifecycle entries after restart can therefore change the parent.
-          // The pinned conversation, active-branch entry ID and kind establish identity;
-          // comparing a replica parent to the durable parent adds no identity guarantee.
-          // Upstream filtering: https://github.com/klntsky/oh-my-pi/blob/b5ec5e33a5e4b9217ee8b5210e20de0abbbf4956/packages/coding-agent/src/collab/host.ts
+          // OMP's linkToWireAncestors rewrites wire parents, so only native
+          // active-branch ancestry can select the fork consistently.
+          // https://github.com/can1357/oh-my-pi/blob/main/packages/coding-agent/src/collab/host.ts#L153-L169
           if (!selected ||
               (target.kind === 'assistant' ? !(selected.type === 'message' && record(selected.message) && selected.message.role === 'assistant')
                 : !(selected.type === 'custom_message' && selected.customType === 'collab-prompt'))) throw new Error('Fork anchor is not on the current active branch');
