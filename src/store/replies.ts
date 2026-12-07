@@ -4,7 +4,6 @@ export interface Reply {
   sessionId: string;
   ompSessionId: string;
   entryId: string;
-  parentEntryId: string | null;
   parts: string[];
   replyTo?: number;
   generation: number;
@@ -24,15 +23,15 @@ export class ReplyLedger {
       ON CONFLICT(session_id) DO UPDATE SET retry_after=MAX(retry_after,excluded.retry_after)`).run(sessionId, until);
   }
 
-  stage(sessionId: string, ompSessionId: string, entryId: string, parentEntryId: string | null,
+  stage(sessionId: string, ompSessionId: string, entryId: string,
     parts: string[], replyTo: number | undefined, generation: number, historical = false): void {
     // Ignored uniqueness conflicts still advance AUTOINCREMENT and commit a write.
     // Filter replayed identities before insertion so reconnects do not fsync old replies.
     this.db.prepare(`INSERT OR IGNORE INTO replies
-      (session_id,omp_session_id,entry_id,parent_entry_id,parts,reply_to,generation,state)
-      SELECT ?,?,?,?,?,?,?,?
+      (session_id,omp_session_id,entry_id,parts,reply_to,generation,state)
+      SELECT ?,?,?,?,?,?,?
       WHERE NOT EXISTS (SELECT 1 FROM replies WHERE session_id=? AND omp_session_id=? AND entry_id=?)`)
-      .run(sessionId, ompSessionId, entryId, parentEntryId,
+      .run(sessionId, ompSessionId, entryId,
         JSON.stringify(parts), replyTo ?? null, generation, historical || !parts.length ? 'done' : 'pending',
         sessionId, ompSessionId, entryId);
   }
@@ -40,7 +39,6 @@ export class ReplyLedger {
   pending(sessionId: string): Reply[] {
     return this.db.prepare("SELECT * FROM replies WHERE session_id=? AND state='pending' ORDER BY id").all(sessionId).map(row => ({
       sessionId: String(row.session_id), ompSessionId: String(row.omp_session_id), entryId: String(row.entry_id),
-      parentEntryId: row.parent_entry_id === null ? null : String(row.parent_entry_id),
       parts: JSON.parse(String(row.parts)) as string[],
       ...(row.reply_to === null ? {} : {replyTo: Number(row.reply_to)}),
       generation: Number(row.generation), nextPart: Number(row.next_part), state: 'pending',
@@ -55,8 +53,9 @@ export class ReplyLedger {
         WHERE session_id=? AND omp_session_id=? AND entry_id=? AND next_part=? AND state='pending'`)
         .run(reply.sessionId, reply.ompSessionId, reply.entryId, reply.nextPart);
       if (Number(result.changes) !== 1) throw new Error(`Reply checkpoint changed for session ${reply.sessionId}, entry ${reply.entryId}, part ${reply.nextPart}`);
-      this.db.prepare('INSERT INTO message_anchors VALUES (?,?,?,?,?,?,?,?)').run(
-        reply.sessionId, reply.ompSessionId, chatId, messageId, reply.entryId, reply.parentEntryId, 'assistant', reply.nextPart);
+      this.db.prepare(`INSERT INTO message_anchors
+        (session_id,omp_session_id,chat_id,message_id,entry_id,kind,part_index) VALUES (?,?,?,?,?,?,?)`).run(
+        reply.sessionId, reply.ompSessionId, chatId, messageId, reply.entryId, 'assistant', reply.nextPart);
       this.db.exec('COMMIT');
     } catch (error) {
       if (this.db.isTransaction) this.db.exec('ROLLBACK');

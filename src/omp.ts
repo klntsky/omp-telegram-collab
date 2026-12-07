@@ -3,6 +3,12 @@ import type { HostFrame, SessionState } from '@oh-my-pi/pi-wire';
 import type { CollabConnection, CollabHandlers, HostBinding, TopicSession } from '../shared/contracts.js';
 import type { HistorySource, HistoryWatch, HistoryWatchOptions } from './history-watch.js';
 
+export interface ForkTarget {
+  ompSessionId: string;
+  entryId: string;
+  kind: 'assistant' | 'collab-prompt';
+}
+
 export interface WorktreeTarget {
   path: string;
   gitDir: string;
@@ -18,7 +24,7 @@ export interface Omp {
   readCollabState(binding: HostBinding, name: string, signal?: AbortSignal): Promise<SessionState>;
   watchHistory(source: HistorySource, options?: HistoryWatchOptions): Promise<HistoryWatch>;
   joinTerminal(executable: string, url: string): ChildProcess;
-  fork(source: TopicSession, destination: TopicSession, target?: {ompSessionId:string;entryId:string;parentEntryId:string|null;kind:'assistant'|'collab-prompt'}, beforeMutation?: () => Promise<void>): Promise<void>;
+  fork(source: TopicSession, destination: TopicSession, target?: ForkTarget, beforeMutation?: () => Promise<void>): Promise<void>;
   existingBinding(session: TopicSession): Promise<{sessionId:string} | undefined>;
   worktree(session: TopicSession, branch?: string, beforeMutation?: () => Promise<void>): Promise<string>;
   topicTitleStatus(session: TopicSession): Promise<{worktree: boolean; branch?: string}>;

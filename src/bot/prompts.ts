@@ -113,7 +113,7 @@ ${content.text}`,
     const sender = details && typeof details === 'object' && 'from' in details &&
       typeof details.from === 'string' ? details.from : undefined;
     const receipt = this.deps.options.store.recordPromptReceipt(session.id,
-      {ompSessionId,entryId:entry.id,parentEntryId:entry.parentId}, sender,
+      {ompSessionId,entryId:entry.id}, sender,
       {text,...(images === undefined ? {} : {images})}, boundary);
     if (!receipt.fresh) return receipt;
     const current = this.deps.getListener(session.id);
