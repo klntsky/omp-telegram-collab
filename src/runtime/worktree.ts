@@ -28,6 +28,13 @@ interface WorktreeDependencies {
   readonly skillProcesses: Set<ChildProcess>;
 }
 
+export class WorktreePreparationError extends Error {
+  constructor(readonly outcome: 'rejected' | 'uncertain', cause: Error) {
+    super(cause.message, { cause });
+    this.name = 'WorktreePreparationError';
+  }
+}
+
 // This owner keeps the complete worktree transaction and its cleanup together.
 export interface RuntimeWorktree {
   worktree(session: TopicSession, branch?: string, beforeMutation?: () => Promise<void>): Promise<string>;
@@ -200,6 +207,7 @@ export function createWorktree(deps: WorktreeDependencies): RuntimeWorktree {
     if (!/^[A-Za-z0-9_-]{1,128}$/.test(session.id)) throw new Error('Invalid managed session identifier');
     // Fence before the first await: even a dormant session's history must have
     // only one writer while native /worktree relocates it.
+    let mutationStarted = false;
     const operation = Promise.resolve().then(async () => {
       const { dir, pin } = await deps.prepare(session);
       const known = deps.managed.get(session.id);
@@ -226,13 +234,15 @@ export function createWorktree(deps: WorktreeDependencies): RuntimeWorktree {
       const config = path.join(dir, 'worktree.yml');
       // RPC needs the session's model settings, but no Collab room or managed
       // host lifecycle. The final host starts only after relocation completes.
+      // cfgCollabAutoStart uses the enum off/view/control, not a boolean:
+      // https://github.com/can1357/oh-my-pi/blob/main/packages/coding-agent/src/collab/settings.ts
       await privateFile(config, JSON.stringify({
-        ...launch.overlay, collab: { autoStart: false }, startup: { checkUpdate: false, setupWizard: false },
+        ...launch.overlay, collab: { autoStart: 'off' }, startup: { checkUpdate: false, setupWizard: false },
       }));
       await beforeMutation?.();
       deps.assertActive();
       if (deps.closed) throw new Error('OMP runtime is stopping');
-      const result = await worktreeRpc(config, pin, launch.args, branch);
+      const result = await worktreeRpc(config, pin, launch.args, () => { mutationStarted = true; }, branch);
       const state = result.state;
       if (state.sessionId !== pin.sessionId || typeof state.sessionFile !== 'string') {
         throw new Error('Native OMP worktree returned an invalid session identity');
@@ -247,19 +257,39 @@ export function createWorktree(deps: WorktreeDependencies): RuntimeWorktree {
       await beforeMutation?.();
       await writeBinding(dir, { ...pin, cwd, sessionFile });
       session.cwd = cwd;
-      if (cwd === pin.cwd) throw new Error(result.text || 'OMP worktree command did not move the session');
+      if (cwd === pin.cwd) {
+        // createSessionWorktree rejects an existing branch before calling the backend:
+        // https://github.com/can1357/oh-my-pi/blob/main/packages/coding-agent/src/session/session-worktree.ts
+        // Other command output is not proof that creation had no side effects.
+        const text = result.text || 'OMP worktree command did not move the session';
+        const rejected = branch !== undefined && text === `Worktree creation failed: Branch '${branch}' already exists; pick another name.`;
+        throw new WorktreePreparationError(rejected ? 'rejected' : 'uncertain', new Error(text));
+      }
       return result.text;
     });
     deps.stopping.set(session.id, operation.then(() => undefined, () => undefined));
     try { return await operation; }
+    catch (error) {
+      if (!mutationStarted || error instanceof WorktreePreparationError) throw error;
+      throw new WorktreePreparationError('uncertain', error instanceof Error ? error : new Error(String(error)));
+    }
     finally { deps.stopping.delete(session.id); }
   }
 
-  async function worktreeRpc(config: string, pin: DurableBinding, args: string[], branch?: string): Promise<{ text: string; state: Record<string, unknown> }> {
+  async function worktreeRpc(config: string, pin: DurableBinding, args: string[], started: () => void, branch?: string): Promise<{ text: string; state: Record<string, unknown> }> {
+    // This temporary process needs no UI, skill, context-file or LSP discovery.
+    // Keep extensions: SDK createAgentSession must register extension providers
+    // before restoring a session model; --no-tools would disable that registration.
+    // https://github.com/can1357/oh-my-pi/blob/main/packages/coding-agent/src/sdk.ts
+    // Model registry discovery remains enabled: native RPC requires a valid model.
     const child = spawn(deps.config.omp.executable, [
       ...args, '--mode', 'rpc', '--resume', pin.sessionFile,
       '--cwd', pin.cwd, '--config', config, '--no-title',
+      '--no-skills', '--no-rules', '--no-context-files', '--no-ui', '--no-lsp',
     ], { cwd: pin.cwd, env: childEnvironment(), stdio: ['pipe', 'pipe', 'pipe'] });
+    // Node emits spawn only after successful process creation. An error without
+    // spawn (ENOENT/EAGAIN) proves no native command executed and is retryable.
+    child.once('spawn', started);
     deps.skillProcesses.add(child);
     let buffer = '';
     let diagnostics = '';
