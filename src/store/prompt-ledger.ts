@@ -182,7 +182,7 @@ export class PromptLedger {
     if (previous) {
       if (previous.entryId !== anchor.entryId || previous.parentEntryId !== anchor.parentEntryId ||
           previous.kind !== anchor.kind || previous.partIndex !== anchor.partIndex)
-        throw new Error(`Conflicting message anchor for session ${sessionId}, OMP session ${anchor.ompSessionId}, chat ${chatId}, message ${messageId}`);
+        throw new Error(`Conflicting message anchor for session ${sessionId}, OMP session ${anchor.ompSessionId}, https://t.me/c/${String(chatId).replace(/^-100/, '')}/${messageId}`);
       return;
     }
     this.db.prepare('INSERT INTO message_anchors VALUES (?,?,?,?,?,?,?,?)')

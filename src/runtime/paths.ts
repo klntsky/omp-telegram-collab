@@ -38,7 +38,7 @@ export function createPaths(deps: PathsDependencies): RuntimePaths {
   async function validateSessionPaths(sessions: TopicSession[], config = deps.config): Promise<void> {
     for (const session of sessions) {
       const assigned = findInstance(config, session.botId, session.chatId);
-      if (assigned && session.instanceId !== assigned.instance.id) throw new Error(`Chat ${session.chatId} has history pinned to another instance ID`);
+      if (assigned && session.instanceId !== assigned.instance.id) throw new Error(`Chat https://t.me/c/${String(session.chatId).replace(/^-100/, '')}/${session.threadId} has history pinned to another instance ID`);
     }
     for (const session of sessions) {
       if (session.runtime.kind !== 'managed') continue;

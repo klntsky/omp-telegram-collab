@@ -188,7 +188,7 @@ export async function routeLifecycle(deps: InputLifecycleDependencies, ctx: Mess
             () => !deps.stopped && deps.sessionAssigned(session),
           )
           .catch((error) => {
-            logEvent('warn', 'could-not-delete-topic-edit-notice', {botId: session.botId, sessionId: session.id, chatId: session.chatId, threadId: session.threadId, messageId: message.message_id, message: `Could not delete topic edit notice (${session.id}, ${message.message_id}).`, error});
+            logEvent('warn', 'could-not-delete-topic-edit-notice', {botId: session.botId, sessionId: session.id, chatId: session.chatId, threadId: session.threadId, messageId: message.message_id, message: `Could not delete topic edit notice (${session.id}, https://t.me/c/${String(session.chatId).replace(/^-100/, '')}/${message.message_id}).`, error});
           });
       }
       return true;
