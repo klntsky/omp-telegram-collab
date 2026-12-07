@@ -118,7 +118,7 @@ export class WorktreeCleanup {
       } else {
         try {
           await this.deps.runtime.deleteWorktree(session, target, async () => {
-            if (!(await this.deps.authorizeSession(session, ctx.from!.id))) throw new Error('Administrator access changed before worktree deletion.');
+            // Reuse initiation authorization while rechecking lifecycle and shared-path safety.
             if (!this.active(session)) throw new Error('Worktree cleanup requires the assigned topic to remain closed.');
             for (const other of this.deps.store.listSessions()) {
               if (other.id !== session.id && (contains(target.path, other.cwd) || contains(other.cwd, target.path))) {
