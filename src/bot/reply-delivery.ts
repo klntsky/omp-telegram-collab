@@ -34,7 +34,7 @@ export class ReplyDelivery {
     const text = entry.message.content.filter(part => part.type === 'text').map(part => part.text).join('\n');
     if (!text.trim()) return;
     const store = this.deps.options.store;
-    store.replies.stage(session.id, ompSessionId, entry.id, entry.parentId,
+    store.replies.stage(session.id, ompSessionId, entry.id,
       historical ? [] : renderTelegramMarkdown(text), replyTo, store.getSessionGeneration(session.id), historical);
   }
 

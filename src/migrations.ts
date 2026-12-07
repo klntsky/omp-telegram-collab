@@ -79,7 +79,7 @@ export function initializeDatabase(db: DatabaseSync): void {
   db.exec('BEGIN IMMEDIATE');
   try {
     const version = Number(db.prepare('PRAGMA user_version').get()!.user_version);
-    if (version !== 0 && version !== 10 && version !== 11 && version !== 12)
+    if (version !== 0 && version !== 10 && version !== 11 && version !== 12 && version !== 13)
       throw new Error(`Unsupported database schema version ${version}`);
     if (version === 0) {
       const existing = db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' LIMIT 1").get();
@@ -88,7 +88,14 @@ export function initializeDatabase(db: DatabaseSync): void {
     }
     if (version === 10 || version === 11) upgradeReplies(db, version);
     db.exec(promptQueueSchema);
-    if (version !== 12) db.exec('PRAGMA user_version=12');
+    if (version !== 13) {
+      // Disk and Collab wire ancestry differ for the same native entry. Retain
+      // all delivery/provenance data while removing the obsolete identity fields.
+      // https://github.com/can1357/oh-my-pi/blob/main/packages/coding-agent/src/collab/host.ts#L153-L169
+      db.exec('ALTER TABLE message_anchors DROP COLUMN parent_entry_id');
+      db.exec('ALTER TABLE replies DROP COLUMN parent_entry_id');
+      db.exec('PRAGMA user_version=13');
+    }
     db.exec('COMMIT');
   } catch (error) {
     try { if (db.isTransaction) db.exec('ROLLBACK'); }

@@ -8,11 +8,12 @@ import { enrollForum } from '../helpers/telegram-actions.js';
 import { completeWriteTask, createWriteTask, readSessionHistory, writeScenario } from '../helpers/model-tasks.js';
 import { combineTelegramErrors } from '../helpers/errors.js';
 import test from 'node:test';
+import { telegramTestTimeouts } from '../../../scripts/lib/telegram-test-deadline.js';
 
 export function registerForkFailures(): void {
 // Permanent: Shared live Telegram fixture seeds source history and binding for the two fork
 // failure checkpoints below; this container supplies setup rather than another behavior case.
-test('Telegram fork failures preserve completed forks and reject interrupted preparation', { timeout: 480000 }, async t => {
+test('Telegram fork failures preserve completed forks and reject interrupted preparation', { timeout: telegramTestTimeouts.provision + 480000 }, async t => {
   const seed = createWriteTask('fork-failure-seed');
   const recovery = createWriteTask('fork-notification-recovery');
   const probe = createWriteTask('fork-interruption-probe');

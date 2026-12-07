@@ -1,63 +1,85 @@
 import assert from 'node:assert/strict';
-import { existsSync } from 'node:fs';
-import { mkdtemp, readFile, rm, unlink, writeFile } from 'node:fs/promises';
+import { access, readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
-import { tmpdir } from 'node:os';
 import { it } from 'node:test';
 import { AbortController as TelegramAbortController } from 'abort-controller';
 import type { CollaborationTest } from '../helpers/collaboration-fixture.js';
 import { combineTelegramErrors } from '../helpers/errors.js';
 import { clickPanel, setTopicClosed, submitCallback, waitForPanel, waitForPanelRetired } from '../helpers/telegram-actions.js';
-import { applicationErrors, closeForConfirmation, createCleanupWorktree, requestCleanupConfirmation } from '../helpers/worktree-cleanup.js';
+import { applicationErrors, closeForConfirmation, createCleanupWorktree, requestCleanupConfirmation, restartClosedCleanupSession } from '../helpers/worktree-cleanup.js';
 import { bounded } from '../helpers/async.js';
 
 export function registerWorktreeCleanupConfirmations(getApp: () => CollaborationTest): void {
-  // Permanent: a cached remote-tracking ref can outlive its server-side branch.
-  // Deletion must recheck remote durability and dirtiness; ordinary confirmed
-  // cleanup does not exercise the decision to skip a second confirmation.
-  it('clean remote branch deletes from the offer while local dirty and stale remote branches require confirmation', async t => {
+  // Permanent: local branches and detached HEADs need no preconfirmation when
+  // Git can remove them normally. Dirty data instead requires an explicit force
+  // approval, covered by the lifecycle and durable-approval scenarios below.
+  it('clean local and detached worktrees delete immediately from the offer', async () => {
+    const app = getApp();
+    for (const detached of [false, true]) {
+      const { session, target } = await createCleanupWorktree(app);
+      if (detached) await app.omp.git(target.path, 'checkout', '--detach');
+      const errorsBefore = (await applicationErrors(app)).length;
+      const start = app.apiCalls.length;
+      await setTopicClosed(app, session, true);
+      const offer = await waitForPanel(app, 'worktree-cleanup', 'wtcleanup:o:', start, session.threadId);
+      const removalStart = app.apiCalls.length;
+      await clickPanel(app, offer, 0);
+      await waitForPanelRetired(app, offer, removalStart);
+      await assert.rejects(access(target.path), { code: 'ENOENT' });
+      assert.equal(app.apiCalls.slice(removalStart).some(call =>
+        JSON.stringify(call.payload).includes('wtcleanup:f:')), false);
+      const registry = await app.omp.git(target.commonDir, 'worktree', 'list', '--porcelain');
+      assert.ok(!registry.split('\n').includes(`worktree ${target.path}`));
+      const binding = JSON.parse(await readFile(join(app.omp.dataDir, 'sessions', session.id, 'binding.json'), 'utf8'));
+      assert.equal(binding.removedWorktree, true);
+      assert.deepEqual((await applicationErrors(app)).slice(errorsBefore), []);
+    }
+  });
+
+  // Permanent: one force attempt must not override Git's independent worktree
+  // lock. The same approval may succeed only after that lock is removed.
+  it('locked worktree Delete anyway preserves the lock and succeeds after explicit unlock', async t => {
     const app = getApp();
     const { session, target } = await createCleanupWorktree(app);
-    const remote = await mkdtemp(join(tmpdir(), 'cleanup-remote-'));
-    const name = `cleanup-${session.id}`;
-    t.after(() => rm(remote, { recursive: true, force: true }));
-    t.after(() => app.omp.git(target.commonDir, 'remote', 'remove', name));
-    await app.omp.git(remote, 'init', '--bare');
-    await app.omp.git(target.path, 'remote', 'add', name, remote);
-    const branch = await app.omp.git(target.path, 'branch', '--show-current');
-    assert.equal((await app.runtime.inspectWorktree(session))!.skipConfirmation, false);
-    await app.omp.git(target.path, 'push', name, `HEAD:refs/heads/${branch.trim()}`);
-    const dirty = join(target.path, 'untracked-cleanup-file');
-    await writeFile(dirty, 'retain this');
-    assert.equal((await app.runtime.inspectWorktree(session))!.skipConfirmation, false);
-    await unlink(dirty);
-    assert.equal((await app.runtime.inspectWorktree(session))!.skipConfirmation, true);
-    await app.omp.git(remote, 'update-ref', '-d', `refs/heads/${branch.trim()}`);
-    assert.equal((await app.runtime.inspectWorktree(session))!.skipConfirmation, false);
-    await app.omp.git(target.path, 'push', name, `HEAD:refs/heads/${branch.trim()}`);
+    await app.omp.git(target.commonDir, 'worktree', 'lock', target.path);
+    let locked = true;
+    t.after(async () => {
+      if (locked) await app.omp.git(target.commonDir, 'worktree', 'unlock', target.path);
+    });
     const start = app.apiCalls.length;
     await setTopicClosed(app, session, true);
     const offer = await waitForPanel(app, 'worktree-cleanup', 'wtcleanup:o:', start, session.threadId);
-    const closed = app.store.getSession(session.id)!;
-    const stale = await app.runtime.inspectWorktree(closed);
-    assert.ok(stale?.skipConfirmation);
-    await app.omp.git(remote, 'update-ref', '-d', `refs/heads/${branch.trim()}`);
-    await assert.rejects(app.runtime.deleteWorktree(closed, stale, async () => {}),
-      /Worktree is no longer clean with a branch on a remote/);
-    assert.equal(existsSync(target.path), true);
-    await app.omp.git(target.path, 'push', name, `HEAD:refs/heads/${branch.trim()}`);
-    const removalStart = app.apiCalls.length;
+    const refusalStart = app.apiCalls.length;
+    let errorsBefore = (await applicationErrors(app)).length;
     await clickPanel(app, offer, 0);
-    await waitForPanelRetired(app, offer, removalStart);
-    assert.equal(existsSync(target.path), false);
-    const binding = JSON.parse(await readFile(join(app.omp.dataDir, 'sessions', session.id, 'binding.json'), 'utf8'));
-    assert.equal(binding.removedWorktree, true);
+    const approval = await waitForPanel(app, 'worktree-cleanup', 'wtcleanup:f:', refusalStart, session.threadId);
+    await app.waitForCondition(async () =>
+      (await applicationErrors(app)).slice(errorsBefore).some(error => /locked/.test(JSON.stringify(error))));
+    errorsBefore = (await applicationErrors(app)).length;
+    const forceStart = app.apiCalls.length;
+    await clickPanel(app, approval, 0);
+    const retry = await waitForPanel(app, 'worktree-cleanup', 'wtcleanup:f:', forceStart, session.threadId);
+    await app.waitForCondition(async () =>
+      (await applicationErrors(app)).slice(errorsBefore).some(error => /locked/.test(JSON.stringify(error))));
+    await access(target.path);
+    assert.equal(retry.buttons[0], approval.buttons[0]);
+    assert.equal(JSON.parse(await readFile(join(app.omp.dataDir, 'sessions', session.id, 'binding.json'), 'utf8')).removedWorktree, undefined);
+    const registry = await app.omp.git(target.commonDir, 'worktree', 'list', '--porcelain');
+    assert.ok(registry.split('\n').includes(`worktree ${target.path}`));
+    assert.ok(registry.split('\n').includes('locked'));
+    await app.omp.git(target.commonDir, 'worktree', 'unlock', target.path);
+    locked = false;
+    const removalStart = app.apiCalls.length;
+    await clickPanel(app, retry, 0);
+    await waitForPanelRetired(app, retry, removalStart);
+    await assert.rejects(access(target.path), { code: 'ENOENT' });
+    assert.equal(JSON.parse(await readFile(join(app.omp.dataDir, 'sessions', session.id, 'binding.json'), 'utf8')).removedWorktree, true);
   });
 
-  // Permanent: Telegram may enqueue Confirm with the pre-Cancel button snapshot.
+  // Permanent: Telegram may enqueue Delete anyway with the pre-Cancel snapshot.
   // Durable revocation must beat that stale update across restart/new approval;
   // valid-approval persistence tests do not cover revoked-token reuse.
-  it('worktree cleanup queued Confirm stays revoked after Cancel and fresh confirmation across restart', { timeout: 120000 }, async t => {
+  it('worktree cleanup queued force approval stays revoked after Cancel and fresh approval across restart', { timeout: 120000 }, async t => {
     const app = getApp();
     const { session, target } = await createCleanupWorktree(app);
     const confirmation = await closeForConfirmation(app, session);
@@ -110,38 +132,35 @@ export function registerWorktreeCleanupConfirmations(getApp: () => Collaboration
     }
     if (queuedConfirm) await bounded(queuedConfirm, t.signal);
     const offer = await waitForPanel(app, 'worktree-cleanup', 'wtcleanup:o:', start, session.threadId);
-    assert.ok(existsSync(target.path));
+    await access(target.path);
     const fresh = await requestCleanupConfirmation(app, session, offer);
     assert.notEqual(fresh.buttons[0], confirmation.buttons[0]);
-    await app.restart();
-    await app.runtime.stop(app.store.getSession(session.id)!);
+    await restartClosedCleanupSession(app, session);
     const cancelledToken = confirmation.buttons[0]!.split(':').at(-1)!;
     assert.equal(app.store.worktreeConfirmations.get(session.id, confirmation.messageId, cancelledToken), undefined);
-    assert.ok(existsSync(target.path));
+    await access(target.path);
     const removalStart = app.apiCalls.length;
     await submitCallback(app, fresh, fresh.buttons[0]!);
     await waitForPanelRetired(app, fresh, removalStart);
-    assert.equal(existsSync(target.path), false);
+    await assert.rejects(access(target.path), { code: 'ENOENT' });
   });
 
   // Permanent: valid approvals must survive restart, remain inactive while the
   // topic is reopened, and tolerate duplicate delivery without repeated deletion.
   // The queued-Cancel case instead exercises an approval that has been revoked.
-  it('worktree cleanup offers and confirmations survive restart and reopen while duplicate callbacks delete once', async () => {
+  it('worktree cleanup offers and force approvals survive restart and reopen while duplicate callbacks delete once', async () => {
     const app = getApp();
     const { session, target } = await createCleanupWorktree(app);
     const bindingPath = join(app.omp.dataDir, 'sessions', session.id, 'binding.json');
     let start = app.apiCalls.length;
     await setTopicClosed(app, session, true);
     const offer = await waitForPanel(app, 'worktree-cleanup', 'wtcleanup:o:', start, session.threadId);
-    await app.restart();
-    await app.runtime.stop(app.store.getSession(session.id)!);
+    await restartClosedCleanupSession(app, session);
     const confirmation = await requestCleanupConfirmation(app, session, offer);
-    await app.restart();
-    await app.runtime.stop(app.store.getSession(session.id)!);
+    await restartClosedCleanupSession(app, session);
     await setTopicClosed(app, session, false);
     await submitCallback(app, confirmation, confirmation.buttons[0]!);
-    assert.ok(existsSync(target.path));
+    await access(target.path);
     assert.equal(JSON.parse(await readFile(bindingPath, 'utf8')).removedWorktree, undefined);
     await setTopicClosed(app, session, true);
     start = app.apiCalls.length;
@@ -151,7 +170,7 @@ export function registerWorktreeCleanupConfirmations(getApp: () => Collaboration
       submitCallback(app, confirmation, confirmation.buttons[0]!),
     ]);
     await waitForPanelRetired(app, confirmation, start);
-    assert.equal(existsSync(target.path), false);
+    await assert.rejects(access(target.path), { code: 'ENOENT' });
     assert.equal(JSON.parse(await readFile(bindingPath, 'utf8')).removedWorktree, true);
     const registry = await app.omp.git(target.commonDir, 'worktree', 'list', '--porcelain');
     assert.ok(!registry.split('\n').includes(`worktree ${target.path}`));
@@ -161,7 +180,7 @@ export function registerWorktreeCleanupConfirmations(getApp: () => Collaboration
   // Permanent: replacing a Git registration at the same pathname must invalidate
   // its old approval. This tests bot confirmation identity before deletion,
   // separately from the runtime's lower-level filesystem identity checks.
-  it('worktree cleanup confirmation cannot delete a different registered directory at the same path', async t => {
+  it('worktree cleanup force approval cannot delete a different registered directory at the same path', async t => {
     const app = getApp();
     const { session, target } = await createCleanupWorktree(app);
     const confirmation = await closeForConfirmation(app, session);
@@ -187,7 +206,7 @@ export function registerWorktreeCleanupConfirmations(getApp: () => Collaboration
     await clickPanel(app, confirmation, 0);
     await waitForPanel(app, 'worktree-cleanup', 'wtcleanup:o:', start, session.threadId);
     assert.equal(await readFile(sentinel, 'utf8'), 'retain the replacement worktree\n');
-    assert.ok(existsSync(displaced));
+    await access(displaced);
     assert.equal(JSON.parse(await readFile(join(app.omp.dataDir, 'sessions', session.id, 'binding.json'), 'utf8')).removedWorktree, undefined);
     assert.deepEqual((await applicationErrors(app)).slice(errorsBefore), []);
   });

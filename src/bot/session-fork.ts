@@ -3,6 +3,7 @@ import type { Context, Bot } from 'grammy';
 import type { TopicSession, PromptContent, HostBinding } from '../../shared/contracts.js';
 import type { BotOptions } from '../bot.js';
 import { contextDestination, replyTo, sendTo, forwardTo } from '../telegram-destination.js';
+import type { ForkTarget } from '../omp.js';
 import { topicDestination } from '../../shared/topic-destination.js';
 import { refreshTermination } from '../config.js';
 export interface SessionForkDependencies {
@@ -42,7 +43,7 @@ export class SessionFork {
     };
     await check();
     const binding = await this.dependencies.options.runtime.existingBinding(source);
-    let target: {ompSessionId:string;entryId:string;parentEntryId:string|null;kind:'assistant'|'collab-prompt'} | undefined;
+    let target: ForkTarget | undefined;
     const replied = ctx.message?.reply_to_message;
     const reply = replied && !replied.forum_topic_created && replied.message_id !== source.threadId
       ? replied : undefined;

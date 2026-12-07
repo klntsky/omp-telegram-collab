@@ -14,7 +14,6 @@ export type PendingSkillKey = { botId: number; destination: TopicDestination; us
 export interface MessageAnchor {
   ompSessionId: string;
   entryId: string;
-  parentEntryId: string | null;
   kind: 'collab-prompt' | 'assistant';
   partIndex: number;
 }

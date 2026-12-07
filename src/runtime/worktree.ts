@@ -28,12 +28,25 @@ interface WorktreeDependencies {
   readonly skillProcesses: Set<ChildProcess>;
 }
 
+export class WorktreeRemovalError extends Error {
+  constructor(cause: unknown) {
+    super(cause instanceof Error ? cause.message : String(cause), { cause });
+    this.name = 'WorktreeRemovalError';
+    if (cause instanceof Error) {
+      for (const key of ['code', 'signal', 'killed']) {
+        const value: unknown = Reflect.get(cause, key);
+        if (value !== undefined) Object.defineProperty(this, key, { value, enumerable: true });
+      }
+    }
+  }
+}
+
 // This owner keeps the complete worktree transaction and its cleanup together.
 export interface RuntimeWorktree {
   worktree(session: TopicSession, branch?: string, beforeMutation?: () => Promise<void>): Promise<string>;
   topicTitleStatus(session: TopicSession): Promise<{ worktree: boolean; branch?: string }>;
   inspectWorktree(session: TopicSession): Promise<WorktreeTarget | undefined>;
-  deleteWorktree(session: TopicSession, target: WorktreeTarget, beforeMutation: () => Promise<void>): Promise<void>;
+  deleteWorktree(session: TopicSession, target: WorktreeTarget, beforeMutation: () => Promise<void>, force?: boolean): Promise<void>;
 }
 
 export function createWorktree(deps: WorktreeDependencies): RuntimeWorktree {
@@ -103,30 +116,16 @@ export function createWorktree(deps: WorktreeDependencies): RuntimeWorktree {
     return target;
   }
 
-  async function canSkipConfirmation(cwd: string): Promise<boolean> {
-    if (await git(cwd, ['status', '--porcelain', '--untracked-files=all'])) return false;
-    const branch = await git(cwd, ['branch', '--show-current']);
-    if (!branch) return false;
-    const remotes = (await git(cwd, ['remote']))!.split('\n').filter(Boolean);
-    // Query the server because remote-tracking refs can outlive a deleted remote branch.
-    for (const remote of remotes) {
-      const heads = await git(cwd, ['ls-remote', '--heads', '--refs', remote, `refs/heads/${branch}`]);
-      if (heads!.split('\n').some(line => line.split('\t')[1] === `refs/heads/${branch}`)) return true;
-    }
-    return false;
-  }
-
   async function inspectWorktree(session: TopicSession): Promise<WorktreeTarget | undefined> {
     deps.assertActive();
     if (deps.closed || deps.stopping.has(session.id)) throw new Error('OMP runtime is stopping');
     if (session.runtime.kind !== 'managed') return undefined;
     if (!/^[A-Za-z0-9_-]{1,128}$/.test(session.id)) throw new Error('Invalid managed session identifier');
     const pin = await deps.readManagedBinding(session);
-    const target = pin && await inspectBinding(pin);
-    return target ? { ...target, skipConfirmation: await canSkipConfirmation(target.path) } : undefined;
+    return pin ? inspectBinding(pin) : undefined;
   }
 
-  async function deleteWorktree(session: TopicSession, target: WorktreeTarget, beforeMutation: () => Promise<void>): Promise<void> {
+  async function deleteWorktree(session: TopicSession, target: WorktreeTarget, beforeMutation: () => Promise<void>, force = false): Promise<void> {
     const assertBoundary = (operation?: Promise<void>) => {
       deps.assertActive();
       if (deps.closed || deps.stopping.get(session.id) !== operation || deps.pending.has(session.id)) throw new Error('OMP runtime is stopping');
@@ -152,9 +151,6 @@ export function createWorktree(deps: WorktreeDependencies): RuntimeWorktree {
           throw new Error('An OMP host still uses this worktree');
         }
       }
-      if (target.skipConfirmation && !await canSkipConfirmation(target.path)) {
-        throw new Error('Worktree is no longer clean with a branch on a remote. Request deletion again to confirm.');
-      }
       await beforeMutation();
       assertBoundary(operation);
       for (const [id, host] of deps.managed) {
@@ -171,7 +167,12 @@ export function createWorktree(deps: WorktreeDependencies): RuntimeWorktree {
       protectPaths(target, pin);
       // Git owns dirty/locked-worktree refusal and exact-path registration updates.
       // https://github.com/git/git/blob/master/builtin/worktree.c (remove_worktree)
-      await git(target.commonDir, ['worktree', 'remove', '--', target.path]);
+      // One --force permits dirty removal but still protects locked trees, which require two.
+      try {
+        await git(target.commonDir, ['worktree', 'remove', ...(force ? ['--force'] : []), '--', target.path]);
+      } catch (error) {
+        throw new WorktreeRemovalError(error);
+      }
       // Persist the applied outcome even if authorization changes while Git finishes.
       await writeBinding(path.join(deps.config.dataDir, 'sessions', session.id), { ...pin, removedWorktree: true });
     }).finally(() => {
