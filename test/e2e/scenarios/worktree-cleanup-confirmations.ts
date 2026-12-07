@@ -6,7 +6,7 @@ import { AbortController as TelegramAbortController } from 'abort-controller';
 import type { CollaborationTest } from '../helpers/collaboration-fixture.js';
 import { combineTelegramErrors } from '../helpers/errors.js';
 import { clickPanel, setTopicClosed, submitCallback, waitForPanel, waitForPanelRetired } from '../helpers/telegram-actions.js';
-import { applicationErrors, closeForConfirmation, createCleanupWorktree, requestCleanupConfirmation } from '../helpers/worktree-cleanup.js';
+import { applicationErrors, closeForConfirmation, createCleanupWorktree, requestCleanupConfirmation, restartClosedCleanupSession } from '../helpers/worktree-cleanup.js';
 import { bounded } from '../helpers/async.js';
 
 export function registerWorktreeCleanupConfirmations(getApp: () => CollaborationTest): void {
@@ -135,8 +135,7 @@ export function registerWorktreeCleanupConfirmations(getApp: () => Collaboration
     await access(target.path);
     const fresh = await requestCleanupConfirmation(app, session, offer);
     assert.notEqual(fresh.buttons[0], confirmation.buttons[0]);
-    await app.restart();
-    await app.runtime.stop(app.store.getSession(session.id)!);
+    await restartClosedCleanupSession(app, session);
     const cancelledToken = confirmation.buttons[0]!.split(':').at(-1)!;
     assert.equal(app.store.worktreeConfirmations.get(session.id, confirmation.messageId, cancelledToken), undefined);
     await access(target.path);
@@ -156,11 +155,9 @@ export function registerWorktreeCleanupConfirmations(getApp: () => Collaboration
     let start = app.apiCalls.length;
     await setTopicClosed(app, session, true);
     const offer = await waitForPanel(app, 'worktree-cleanup', 'wtcleanup:o:', start, session.threadId);
-    await app.restart();
-    await app.runtime.stop(app.store.getSession(session.id)!);
+    await restartClosedCleanupSession(app, session);
     const confirmation = await requestCleanupConfirmation(app, session, offer);
-    await app.restart();
-    await app.runtime.stop(app.store.getSession(session.id)!);
+    await restartClosedCleanupSession(app, session);
     await setTopicClosed(app, session, false);
     await submitCallback(app, confirmation, confirmation.buttons[0]!);
     await access(target.path);

@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { randomUUID } from 'node:crypto';
 import { readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { z } from 'zod';
@@ -16,10 +17,41 @@ export async function createCleanupWorktree(app: CollaborationTest) {
   return { session, target };
 }
 
+export async function restartClosedCleanupSession(app: CollaborationTest, session: TopicSession): Promise<void> {
+  const marker = randomUUID();
+  await app.restart(() => {
+    // Mark the new runtime only after the old service has drained. A timestamp
+    // taken before restart can match the old runtime's final close completion.
+    app.omp.log('workflow.cleanup.close-barrier', { marker });
+  });
+  await waitForCleanupClose(app, session, marker);
+}
+
+async function waitForCleanupClose(app: CollaborationTest, session: TopicSession, marker: string): Promise<void> {
+  // Restoration schedules a separate close operation; neither restart nor a
+  // direct runtime.stop() is a barrier for that queued operation.
+  await app.waitForCondition(async () => {
+    await app.omp.flushLogs();
+    const lines = (await readFile(join(app.omp.logDirectory, 'events.jsonl'), 'utf8')).split('\n').slice(0, -1);
+    let completed = false;
+    for (let index = lines.length - 1; index >= 0; index--) {
+      const entry = JSON.parse(lines[index]!);
+      if (entry.event === 'workflow.cleanup.close-barrier' && entry.data?.marker === marker) return completed;
+      if (entry.event === 'application.log' && entry.data?.event === 'bot-background' &&
+          entry.data.phase === `close:${session.id}`) completed = true;
+    }
+    return false;
+  }, 'cleanup close completion', app.config.omp.startupTimeoutMs);
+  assert.equal(await app.runtime.isRunning(app.store.getSession(session.id)!), false);
+}
+
 export async function closeForConfirmation(app: CollaborationTest, session: TopicSession) {
   const start = app.apiCalls.length;
+  const marker = randomUUID();
+  app.omp.log('workflow.cleanup.close-barrier', { marker });
   await setTopicClosed(app, session, true);
   const offer = await waitForPanel(app, 'worktree-cleanup', 'wtcleanup:o:', start, session.threadId);
+  await waitForCleanupClose(app, session, marker);
   return requestCleanupConfirmation(app, session, offer);
 }
 

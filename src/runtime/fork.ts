@@ -125,7 +125,12 @@ export function createFork(deps: ForkDependencies): RuntimeFork {
         }
         if (target) {
           const selected = branch.find(entry => entry.id === target.entryId);
-          if (!selected || selected.parentId !== target.parentEntryId ||
+          // Collab parents describe the replicated history, which omits internal entries.
+          // Durable lifecycle entries after restart can therefore change the parent.
+          // The pinned conversation, active-branch entry ID and kind establish identity;
+          // comparing a replica parent to the durable parent adds no identity guarantee.
+          // Upstream filtering: https://github.com/klntsky/oh-my-pi/blob/b5ec5e33a5e4b9217ee8b5210e20de0abbbf4956/packages/coding-agent/src/collab/host.ts
+          if (!selected ||
               (target.kind === 'assistant' ? !(selected.type === 'message' && record(selected.message) && selected.message.role === 'assistant')
                 : !(selected.type === 'custom_message' && selected.customType === 'collab-prompt'))) throw new Error('Fork anchor is not on the current active branch');
           if (target.kind === 'collab-prompt') {
