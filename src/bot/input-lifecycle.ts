@@ -1,5 +1,6 @@
+import { capturePromptOrigin } from './session-start.js';
+import type { TopicCreation } from './topic-creation.js';
 import { logEvent } from '../logging.js';
-import { contextDestination, replyTo } from '../telegram-destination.js';
 import type { Bot, Context } from 'grammy';
 import type { TopicSession } from '../../shared/contracts.js';
 import type { InputIntent } from '../telegram-input.js';
@@ -9,26 +10,21 @@ import type { BotOptions } from '../bot.js';
 import type { MessageContext } from './input-router.js';
 import type { TopicDestination } from '../../shared/topic-destination.js';
 import { refreshTermination } from '../config.js';
-import { opendirSync, accessSync, constants, realpathSync } from 'node:fs';
 
 
 
 export interface InputLifecycleDependencies {
-  readonly admissionEpoch: number;
-  announce(session: TopicSession): Promise<void>;
   applySessionTitle(session: TopicSession): Promise<void>;
   assignedId(chatId: number): number;
   authorize(chatId: number, userId: number, statusOnly?: boolean): Promise<void>;
   bot: Bot<Context>;
-  chooseFolder(source: Context, authority: Context | undefined, resume: (cwd: string, authority: Context) => Promise<void>, active?: () => boolean): Promise<boolean>;
+  startSession: TopicCreation['startSession'];
   closedSessions: Map<string, { generation: number; settled: boolean; pending?: Promise<void>; }>;
   createsTopicWorktrees(chatId: number): boolean;
   currentAdmin(ctx: Context): Promise<boolean>;
   defaultNewTopicSkills(chatId: number): string[];
   delivery: TelegramDelivery;
   dropListener(id: string, reason?: string): void;
-  drainPrompts(session: TopicSession): Promise<void>;
-  folderSettings(chatId: number): { instanceId: number; defaultDir: string; options: string[]; };
   getIconIds(): Promise<Record<KnownTopicActivity, string>>;
   readonly id: number;
   metadataOwners: Map<string, SessionMetadataOwner>;
@@ -36,7 +32,6 @@ export interface InputLifecycleDependencies {
   store: BotOptions['store'];
   offerWorktreeCleanup(session: TopicSession): Promise<void>;
   projectTopicTitle(session: TopicSession, title: string, active: () => boolean): Promise<void>;
-  refreshTopicStatus(session: TopicSession): Promise<void>;
   runBackground(phase: string, operation: (signal: AbortSignal) => Promise<void>, signal?: AbortSignal): Promise<void>;
   sessionAssigned(session: TopicSession): boolean;
   invalidateSession(sessionId: string, reason?: string): void;
@@ -57,47 +52,13 @@ export async function routeLifecycle(deps: InputLifecycleDependencies, ctx: Mess
       if (!session) {
         const title = message.forum_topic_created.name;
         const defaultSkills = deps.defaultNewTopicSkills(ctx.chat.id);
-        const folderFingerprint = JSON.stringify(deps.folderSettings(ctx.chat.id));
-        const epoch = deps.admissionEpoch;
-        await deps.chooseFolder(ctx,undefined,async (cwd,authority) => {
-          await deps.authorize(ctx.chat!.id,ctx.from!.id);
-          if (authority.callbackQuery) {
-            await deps.authorize(ctx.chat!.id,authority.from!.id);
-            if (!(await deps.currentAdmin(authority))) throw new Error('Administrator access changed before manual session registration.');
-          }
-          if (epoch !== deps.admissionEpoch || deps.stopped || refreshTermination(deps.config) ||
-              folderFingerprint !== JSON.stringify(deps.folderSettings(ctx.chat!.id)))
-            throw new Error('Folder settings or service state changed before manual session registration.');
-          opendirSync(cwd).closeSync();
-          accessSync(cwd,constants.R_OK | constants.X_OK);
-          if (realpathSync(cwd) !== cwd) throw new Error('Managed working directory identity changed');
-          if (deps.store.getTopic({botId:deps.id,destination})) return;
-          const created = deps.store.createSession(
-            {
-              botId: deps.id,
-              chatId: destination.chatId,
-              threadId: destination.threadId,
-              instanceId: deps.assignedId(ctx.chat!.id), cwd,
-            },
-            title,
-            {kind:'managed'},
-            {
-              preparation: 'topic',
-              prompt: deps.createsTopicWorktrees(ctx.chat!.id)
-                ? {messageId: message.message_id, userId: ctx.from!.id, authorityUserId: authority.from!.id, content: {text:''}, preparation: {automaticWorktree:true}}
-                : undefined,
-            },
-          );
-
-          try {
-            if (defaultSkills.length) deps.store.setNewTopicSkills(created.id, defaultSkills);
-            await deps.announce(created);
-            await deps.refreshTopicStatus(created);
-          } finally {
-            deps.store.finishSessionPreparation(created.id);
-          }
-          await deps.drainPrompts(created);
-        });
+        await deps.authorize(ctx.chat.id,ctx.from!.id);
+        const authorityUserId = deps.createsTopicWorktrees(ctx.chat.id) && await deps.currentAdmin(ctx) ? ctx.from!.id : undefined;
+        await deps.startSession({
+          origin:capturePromptOrigin(ctx),instanceId:deps.assignedId(ctx.chat.id),
+          target:{kind:'existing',threadId:destination.threadId,name:title},
+          extensions:[],skills:{names:[],topicSkills:defaultSkills},worktree:false,
+        },undefined,authorityUserId);
       }
       return true;
     }

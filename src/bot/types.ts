@@ -3,7 +3,7 @@ import type { CollabUiRequest } from '@oh-my-pi/pi-wire';
 import type { TopicSession, CollabConnection, PendingPromptContent, TypingMode } from '../../shared/contracts.js';
 import type { PendingSkillKey } from '../store.js';
 import type { TopicDestination } from '../../shared/topic-destination.js';
-import type { PromptExtension } from '../telegram-commands.js';
+import type { SessionStartRequest } from './session-start.js';
 import type { TopicWriter } from '../topic-writer.js';
 import type { SessionFeed } from '../session-feed.js';
 import type { SessionHistory } from '../session-history.js';
@@ -106,7 +106,7 @@ export interface CapacityRequest {
   messageId: number;
   limit: number;
   expires: number;
-  command?: {source: Context; content: PendingPromptContent; extensions: readonly PromptExtension[]; worktree: boolean; instanceId: number; epoch: number; generation?: number; skills: {names:string[];topicSkills:string[]}; cwd?:string; folderFingerprint?:string};
+  command?: {request:SessionStartRequest;cwd:string;epoch:number;folderFingerprint:string};
 }
 export interface PromptProposal {
   source: Context;
@@ -173,9 +173,8 @@ export interface PresetPanel {
   detailOffset: number;
   choices: PresetAction[];
   continuation?: {
-    kind: 'prompt';
     active: boolean;
-    source: Context;
+    userId: number;
     cwd: string;
     check: () => void;
     resume: (name: string) => Promise<void>;

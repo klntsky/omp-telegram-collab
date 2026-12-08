@@ -1,12 +1,12 @@
 import { logEvent } from '../logging.js';
 import type { Bot, Context } from 'grammy';
-import type { PromptContent, TopicSession } from '../../shared/contracts.js';
+import type { TopicSession } from '../../shared/contracts.js';
 import type { BotOptions } from '../bot.js';
-import type { PromptExtension } from '../telegram-commands.js';
+import type { SessionStartRequest } from './session-start.js';
 import { randomBytes } from 'node:crypto';
-import { accessSync, constants, opendirSync, realpathSync } from 'node:fs';
+import { constants } from 'node:fs';
+import { access, opendir, realpath } from 'node:fs/promises';
 import { configWritable, findInstance, readConfig, refreshTermination, writeConfig } from '../config.js';
-import { isActiveMember, isAdministrator } from '../auth.js';
 import { contextDestination, replyTo, sendTo } from '../telegram-destination.js';
 import { topicDestination } from '../../shared/topic-destination.js';
 import type { CapacityRequest } from './types.js';
@@ -18,6 +18,7 @@ export interface CapacityDependencies {
   stopped(): boolean;
   epoch(): number;
   currentAdmin(ctx: Context): Promise<boolean>;
+  isAdmin(chatId:number,userId:number):Promise<boolean>;
   authorize(chatId: number, userId: number): Promise<void>;
   sessionAssigned(session: TopicSession): boolean;
   assignedId(chatId: number): number;
@@ -25,7 +26,7 @@ export interface CapacityDependencies {
   folderSettings(chatId: number): {instanceId: number; defaultDir: string; options: string[]};
   listen(session: TopicSession): Promise<void>;
   drainPrompts(session: TopicSession): Promise<void>;
-  routePrompt(ctx: Context, content: PromptContent, session?: TopicSession, extensions?: readonly PromptExtension[], worktree?: boolean, skills?: {names:string[];topicSkills:string[]}, cwd?: string): Promise<void>;
+  startSession(request:SessionStartRequest,cwd?:string,authorityUserId?:number):Promise<void>;
 }
 
 export class CapacityAdmission {
@@ -91,29 +92,25 @@ export class CapacityAdmission {
     if (request.command) {
       if (this.deps.stopped() || refreshTermination(this.deps.options.config)) return;
       const command = request.command;
-      const session = request.sessionId ? this.deps.options.store.getSession(request.sessionId) : undefined;
-      if (request.sessionId && (!session || session.status !== 'open' || !this.deps.sessionAssigned(session) ||
-          this.deps.options.store.getSessionGeneration(session.id) !== command.generation)) return;
-      await this.deps.authorize(request.chatId, command.source.from!.id);
-      if (!(await this.deps.currentAdmin(command.source))) return;
-      const approver = await this.deps.bot.api.getChatMember(request.chatId, ctx.from!.id);
-      if (!isActiveMember(approver) || !isAdministrator(approver)) return;
-      if (command.epoch !== this.deps.epoch() || this.deps.stopped() || refreshTermination(this.deps.options.config)) return;
-      if (command.folderFingerprint && command.folderFingerprint !== JSON.stringify(this.deps.folderSettings(request.chatId))) return;
-      if (command.cwd !== undefined) {
-        opendirSync(command.cwd).closeSync();
-        accessSync(command.cwd,constants.R_OK | constants.X_OK);
-        if (realpathSync(command.cwd) !== command.cwd) throw new Error('Managed working directory identity changed');
+      const start = command.request;
+      if (start.origin.userId !== ctx.from!.id) {
+        await this.deps.authorize(request.chatId,start.origin.userId);
+        if (!(await this.deps.isAdmin(request.chatId,start.origin.userId))) return;
       }
+      if (command.epoch !== this.deps.epoch() || this.deps.stopped() || refreshTermination(this.deps.options.config)) return;
+      if (command.folderFingerprint !== JSON.stringify(this.deps.folderSettings(request.chatId))) return;
+      await (await opendir(command.cwd)).close();
+      await access(command.cwd,constants.R_OK | constants.X_OK);
+      if (await realpath(command.cwd) !== command.cwd) throw new Error('Managed working directory identity changed');
       const persisted = readConfig(this.deps.options.config.configPath);
-      if (findInstance(persisted, this.deps.id(), request.chatId)?.instance.id !== command.instanceId ||
-          this.deps.assignedId(request.chatId) !== command.instanceId) return;
+      if (findInstance(persisted, this.deps.id(), request.chatId)?.instance.id !== start.instanceId ||
+          this.deps.assignedId(request.chatId) !== start.instanceId) return;
       if (!(this.deps.options.configWritable?.() ?? configWritable(this.deps.options.config.configPath))) return;
       if (persisted.omp.maxSessions !== request.limit || this.deps.options.runtime.getSessionLimit() !== request.limit) return;
       writeConfig({...persisted, omp:{...persisted.omp,maxSessions:request.limit * 2}});
       this.deps.options.config.omp.maxSessions = request.limit * 2;
       if (!this.deps.options.runtime.increaseSessionLimit(request.limit)) return;
-      await this.deps.routePrompt(command.source, command.content, session, command.extensions, command.worktree, command.skills, command.cwd);
+      await this.deps.startSession(start,command.cwd,ctx.from!.id);
       return;
     }
     const session = this.deps.options.store.getSession(request.sessionId);
@@ -123,11 +120,9 @@ export class CapacityAdmission {
       await replyTo(ctx, contextDestination(ctx), `Configuration is read-only. The session limit is unchanged. Ask the local operator to change its source or permissions, then run:\n${command}`);
       return;
     }
-    const member = await this.deps.bot.api.getChatMember(request.chatId, ctx.from!.id);
     const persisted = readConfig(this.deps.options.config.configPath);
     const assigned = findInstance(persisted, this.deps.id(), request.chatId);
-    if (!isActiveMember(member) || !assigned ||
-        assigned.instance.id !== session.instanceId || !isAdministrator(member)) {
+    if (!assigned || assigned.instance.id !== session.instanceId) {
       await replyTo(ctx, contextDestination(ctx), 'The configured instance assignment or administrator access changed. The session limit is unchanged.');
       return;
     }

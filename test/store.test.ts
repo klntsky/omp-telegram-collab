@@ -325,3 +325,42 @@ test('setup requests rotate safely, remain isolated by bot and expire after ten 
     store.close();
   }
 });
+
+// Permanent: Frozen skill consumption must preserve later selections and other owners,
+// and roll back with failed admission. Live happy paths do not exercise this transaction boundary.
+test('selected skill consumption preserves later selections and other owners across admission rollback', () => {
+  const store = new Store(':memory:');
+  const key = { botId, destination: topicDestination(chatId, topic.threadId), userId: 123 };
+  const otherKeys = [
+    { ...key, botId: botId + 1 },
+    { ...key, destination: topicDestination(chatId + 1, topic.threadId) },
+    { ...key, destination: topicDestination(chatId, topic.threadId + 1) },
+    { ...key, destination: topicDestination(chatId, 1) },
+    { ...key, userId: key.userId + 1 },
+  ];
+  try {
+    store.addPendingSkill(key, 'selected');
+    const frozen = store.getPendingSkills(key);
+    store.addPendingSkill(key, 'later');
+    for (const other of otherKeys) store.addPendingSkill(other, 'selected');
+    const prompt = {messageId:11,userId:key.userId,authorityUserId:key.userId,content:{text:'Frozen task'}};
+    assert.throws(() => store.createSession(topic, 'Rejected admission', { kind: 'managed' }, {
+      prompt,
+      onAdmitted: () => {
+        store.consumePendingSkills(key, frozen);
+        throw new Error('Admission rejected');
+      },
+    }), /Admission rejected/);
+    assert.deepEqual(store.getPendingSkills(key), ['selected', 'later']);
+    assert.equal(store.getTopic({ botId, destination: key.destination }), undefined);
+    store.createSession(topic, 'Accepted admission', { kind: 'managed' }, {
+      prompt,
+      onAdmitted: () => store.consumePendingSkills(key, frozen),
+    });
+    store.consumePendingSkills(key, []);
+    assert.deepEqual(store.getPendingSkills(key), ['later']);
+    for (const other of otherKeys) assert.deepEqual(store.getPendingSkills(other), ['selected']);
+  } finally {
+    store.close();
+  }
+});

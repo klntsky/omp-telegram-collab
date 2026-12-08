@@ -1,185 +1,223 @@
 import type { Context, Bot } from 'grammy';
-import type { TopicSession, PendingPromptContent, HostBinding } from '../../shared/contracts.js';
+import type { TopicSession, HostBinding } from '../../shared/contracts.js';
 import type { BotOptions } from '../bot.js';
-import { contextDestination, replyTo, sendTo, forwardTo } from '../telegram-destination.js';
-import { topicDestination } from '../../shared/topic-destination.js';
+import { sendTo, forwardTo } from '../telegram-destination.js';
+import { topicDestination, type TopicDestination } from '../../shared/topic-destination.js';
 import { codeHtml } from '../telegram-html.js';
-import { accessSync, constants, opendirSync, realpathSync } from 'node:fs';
-import { refreshTermination } from '../config.js';
-import type { PromptExtension } from '../telegram-commands.js';
+import { constants } from 'node:fs';
+import { access, opendir, realpath } from 'node:fs/promises';
+import { randomBytes } from 'node:crypto';
+import { configWritable, refreshTermination } from '../config.js';
+import { SessionCapacityError } from '../runtime/types.js';
 import type { PendingSkillKey } from '../store.js';
 import type { TopicActivity } from './types.js';
+import type { CapacityAdmission } from './capacity-admission.js';
+import type { PromptOrigin, SessionStartRequest } from './session-start.js';
+
+type AttachedSession = {hostId:string;sessionId:string;instanceId:number;cwd:string};
+
 export interface TopicCreationDependencies {
   options: BotOptions;
   bot: Bot<Context>;
   id: number;
   readonly admissionEpoch: number;
   readonly stopped: boolean;
-  authorize(chatId: number, userId: number): Promise<unknown>;
-  currentAdmin(ctx: Context): Promise<boolean>;
+  capacity: CapacityAdmission;
   folderSettings(chatId: number): unknown;
   assignedId(chatId: number): number;
-  assignedCwd(chatId: number): string;
-  chooseFolder(source: Context, authority: Context | undefined, resume: (cwd: string, authority: Context) => Promise<void>): Promise<boolean>;
+  chooseFolder(start: SessionStartRequest, authorityUserId?: number): Promise<string | undefined>;
+  choosePromptPreset(input: {
+    userId:number;destination:TopicDestination;instanceId:number;cwd:string;
+    sessionId?:string;generation?:number;check():void;resume(name:string):Promise<void>;
+  }): Promise<void>;
+  replyPresetText(destination: TopicDestination, text: string, code?: boolean): Promise<void>;
+  usersCanProposePrompts(chatId: number): boolean;
+  allMessagesArePrompts(chatId: number): boolean;
   getIconIds(): Promise<Record<'running' | 'finished', string>>;
   createsTopicWorktrees(chatId: number): boolean;
-  skillKey(ctx: Context): PendingSkillKey;
-  defaultNewTopicSkills(chatId: number): string[];
-  albumContexts(ctx: Context): readonly Context[];
   announce(session: TopicSession): Promise<void>;
   setTopicStatus(session: TopicSession, activity: TopicActivity): Promise<void>;
+  refreshTopicStatus(session: TopicSession): Promise<void>;
   listen(session: TopicSession, binding?: HostBinding, beforeMutation?: () => Promise<void>): Promise<unknown>;
   drainPrompts(session: TopicSession): Promise<void>;
 }
 
 export class TopicCreation {
   constructor(private readonly dependencies: TopicCreationDependencies) {}
-  async newSession(
-    ctx: Context,
-    task?: PendingPromptContent,
-    attached?: { hostId: string; sessionId: string; instanceId: number; cwd: string },
-    name?: string,
-    accepted?: () => void,
-    worktree = false,
-    authority = ctx,
-    extensions: readonly PromptExtension[] = [],
-    reservation?: {bind(id: string): void},
-    cwd?: string,
-    proposedSkills?: {names:string[];topicSkills:string[]},
-  ): Promise<void> {
-    await this.dependencies.authorize(ctx.chat!.id, ctx.from!.id);
-    proposedSkills ??= {names: [], topicSkills: this.dependencies.defaultNewTopicSkills(ctx.chat!.id)};
-    const folderFingerprint = JSON.stringify(this.dependencies.folderSettings(ctx.chat!.id));
-    const epoch = this.dependencies.admissionEpoch;
-    const instanceId = this.dependencies.assignedId(ctx.chat!.id);
-    if (attached && attached.instanceId !== instanceId)
-      throw new Error('The group instance assignment changed');
-    if (worktree && attached) throw new Error('Attached sessions cannot create managed worktrees');
-    if (this.dependencies.assignedId(ctx.chat!.id) !== instanceId)
-      throw new Error('The group instance assignment changed');
-    if (!attached && cwd === undefined && await this.dependencies.chooseFolder(ctx,authority,selected =>
-      this.newSession(ctx,task,attached,name,accepted,worktree,authority,extensions,undefined,selected,proposedSkills))) return;
-    if (!attached && !worktree && task !== undefined && proposedSkills) {
-      const names = [...new Set([...proposedSkills.names,...proposedSkills.topicSkills])];
-      if (names.length) {
-        const available = await this.dependencies.options.runtime.listSkills(instanceId, undefined, undefined, cwd);
-        const missing = names.filter(name => !available.some(skill => skill.name === name));
-        if (missing.length) throw new Error(`Skills are no longer available: ${missing.join(', ')}`);
+
+  // Action owners authorize the sender and acting administrator once. This owner
+  // rechecks mutable assignment and service state, not permissions within that action.
+  async startSession(request: SessionStartRequest, cwd?: string, authorityUserId?: number): Promise<void> {
+    await this.start(request, cwd, authorityUserId);
+  }
+
+  async attachSession(origin: PromptOrigin, attached: AttachedSession, name?: string): Promise<void> {
+    await this.start({
+      origin, instanceId:attached.instanceId, target:{kind:'new',name},
+      extensions:[], skills:{names:[],topicSkills:[]}, worktree:false,
+    }, attached.cwd, undefined, attached);
+  }
+
+  private async start(request: SessionStartRequest, cwd?: string, authorityUserId?: number, attached?: AttachedSession): Promise<void> {
+    const deps = this.dependencies;
+    const {origin, instanceId, target, task, extensions, skills, worktree} = request;
+    const {destination, userId, messageId} = origin;
+    const chatId = destination.chatId;
+    const actor = authorityUserId ?? userId;
+    const manual = target.kind === 'existing';
+    const epoch = deps.admissionEpoch;
+    const folderFingerprint = JSON.stringify(deps.folderSettings(chatId));
+    const automaticWorktree = !attached && !worktree &&
+      !extensions.some(extension => extension.kind === 'worktree') && deps.createsTopicWorktrees(chatId);
+    const check = () => {
+      if (deps.stopped || refreshTermination(deps.options.config) || epoch !== deps.admissionEpoch)
+        throw new Error('The service is stopping');
+      if (deps.assignedId(chatId) !== instanceId)
+        throw new Error('The group instance assignment changed');
+      if (folderFingerprint !== JSON.stringify(deps.folderSettings(chatId)))
+        throw new Error('Folder settings changed before execution. Send the command again.');
+      if (request.proposalMode !== undefined &&
+          (!deps.usersCanProposePrompts(chatId) || deps.allMessagesArePrompts(chatId) !== request.proposalMode))
+        throw new Error('This prompt proposal is no longer active.');
+    };
+    check();
+    if (manual && deps.options.store.getTopic({botId:deps.id,destination:topicDestination(chatId,target.threadId)})) return;
+    if (cwd === undefined) {
+      cwd = await deps.chooseFolder(request,manual ? undefined : authorityUserId);
+      if (cwd === undefined) return;
+    }
+    check();
+    if (!attached && (!manual || automaticWorktree) && authorityUserId === undefined)
+      throw new Error(manual ? 'Administrator access changed before worktree creation.' : 'Administrator access changed before topic creation.');
+    await (await opendir(cwd)).close();
+    await access(cwd,constants.R_OK | constants.X_OK);
+    if (await realpath(cwd) !== cwd) throw new Error('Managed working directory identity changed');
+    if (extensions.some(extension => extension.kind === 'model-preset' && extension.name === undefined)) {
+      await deps.choosePromptPreset({
+        userId:actor,destination,instanceId,cwd,check,
+        resume:name => {
+          check();
+          return this.startSession({...request,extensions:extensions.map(extension =>
+            extension.kind === 'model-preset' && extension.name === undefined ? {...extension,name} : extension)},cwd,authorityUserId);
+        },
+      });
+      return;
+    }
+    if (extensions.some(extension => extension.kind === 'model-preset')) {
+      const names = await deps.options.runtime.availableModelPresets(instanceId,cwd);
+      for (const extension of extensions) {
+        if (extension.kind === 'model-preset' && (extension.name === undefined || !names.includes(extension.name))) {
+          await deps.replyPresetText(destination,`Unknown model preset: ${extension.name}. Available presets: ${names.join(', ') || '(none)'}\nPlease refine your request with an available preset.`);
+          return;
+        }
       }
     }
-    const title =
-      (name ?? task?.text.replace(/(?:^|\s)\/skill:[^\s]+/g, ' ') ?? '')
-        .replace(/\s+/g, ' ')
-        .trim()
-        .slice(0, 128) || 'OMP session';
-    const initialIcon =
-      task !== undefined && !worktree ? (await this.dependencies.getIconIds()).running : undefined;
-    if (!(await this.dependencies.currentAdmin(authority)))
-      throw new Error('Administrator access changed before topic creation.');
-    if (this.dependencies.stopped || refreshTermination(this.dependencies.options.config)) throw new Error('The service is stopping');
-    if (epoch !== this.dependencies.admissionEpoch || folderFingerprint !== JSON.stringify(this.dependencies.folderSettings(ctx.chat!.id)))
-      throw new Error('Folder settings changed before topic creation. Send the command again.');
-    if (cwd !== undefined) {
-      opendirSync(cwd).closeSync();
-      accessSync(cwd,constants.R_OK | constants.X_OK);
-      if (realpathSync(cwd) !== cwd) throw new Error('Managed working directory identity changed');
+    const taskSkills = task !== undefined && !worktree
+      ? [...new Set([...skills.topicSkills,...skills.names,...extensions.flatMap(extension => extension.kind === 'skill' ? [extension.name] : [])])] : [];
+    if (!attached && taskSkills.length) {
+      const available = await deps.options.runtime.listSkills(instanceId,undefined,undefined,cwd);
+      const missing = taskSkills.filter(name => !available.some(skill => skill.name === name));
+      if (missing.length) throw new Error(`Skills are no longer available: ${missing.map(name => `/skill:${name}`).join(', ')}. Use /skills clear for explicit selections. Restore a missing topic-default skill, or create a new topic after changing the forum default.`);
     }
-    const topic = await this.dependencies.bot.api.createForumTopic(
-      ctx.chat!.id,
-      title,
-      initialIcon ? { icon_custom_emoji_id: initialIcon } : {},
-    );
-    if (this.dependencies.assignedId(ctx.chat!.id) !== instanceId)
-      throw new Error('The group instance assignment changed');
-    if (epoch !== this.dependencies.admissionEpoch || folderFingerprint !== JSON.stringify(this.dependencies.folderSettings(ctx.chat!.id)))
-      throw new Error('Folder settings changed during topic creation. Send the command again.');
-    const automaticWorktree = !attached && !worktree && !extensions.some(extension => extension.kind === 'worktree') && this.dependencies.createsTopicWorktrees(ctx.chat!.id);
-    const session = this.dependencies.options.store.createSession(
-      { botId: this.dependencies.id, chatId: ctx.chat!.id, threadId: topic.message_thread_id, instanceId, cwd: attached?.cwd ?? cwd ?? this.dependencies.assignedCwd(ctx.chat!.id) },
-      title,
-      attached
-        ? { kind: 'attached', instanceId: attached.hostId, sessionId: attached.sessionId }
-        : { kind: 'managed' },
-      {
-        preparation: 'topic',
-        onAdmitted: !worktree && task !== undefined ? accepted : undefined,
-        prompt: !worktree && (task !== undefined || automaticWorktree || extensions.length)
-          ? {
-              messageId: ctx.message!.message_id,
-              userId: ctx.from!.id,
-              authorityUserId: authority.from!.id,
-              content: task ?? { text: '' },
-              preparation: { automaticWorktree, extensions: [...extensions] },
-            }
-          : undefined,
-      },
-    );
+    const preparations = extensions.filter(extension => extension.kind !== 'skill');
+    let reservation: {bind(id:string):void;release():void} | undefined;
+    if (!manual && !attached && request.proposalMode === undefined && extensions.length) {
+      try {
+        reservation = await deps.options.runtime.reserveSession(undefined,async () => check());
+      } catch (error) {
+        if (!(error instanceof SessionCapacityError)) throw error;
+        check();
+        if (!(deps.options.configWritable?.() ?? configWritable(deps.options.config.configPath))) {
+          await sendTo(deps.bot.api,destination,`${error.message}\nConfiguration is read-only; ask the local operator to increase the configured capacity.`);
+          return;
+        }
+        const token = randomBytes(16).toString('base64url');
+        deps.capacity.pruneExpired();
+        const message = await sendTo(deps.bot.api,destination,`OMP session limit reached (${error.limit}). Increase shared capacity to ${error.limit * 2} and execute this command?`,{
+          reply_markup:{inline_keyboard:[[
+            {text:'Approve',callback_data:`capacity:approve:${token}`},
+            {text:'Cancel',callback_data:`capacity:cancel:${token}`},
+          ]]},
+        });
+        check();
+        deps.capacity.set(token,{
+          sessionId:'',chatId,threadId:destination.kind === 'topic' ? destination.threadId : 1,
+          messageId:message.message_id,limit:error.limit,expires:Date.now()+300000,
+          command:{request,cwd,epoch,folderFingerprint},
+        });
+        setTimeout(() => deps.capacity.delete(token),300000).unref();
+        return;
+      }
+    }
     try {
-      reservation?.bind(session.id);
-      if (worktree) {
-        const text = await this.dependencies.options.runtime.worktree(session, task?.text || undefined);
-        this.dependencies.options.store.setSessionCwd(session.id, session.cwd);
-        task = undefined;
-        await replyTo(ctx, topicDestination(session.chatId, session.threadId), `🌳 ${codeHtml(text)}`, { parse_mode: 'HTML' });
+      check();
+      const title = (target.name ?? task?.text.replace(/(?:^|\s)\/skill:[^\s]+/g,' ') ?? '')
+        .replace(/\s+/g,' ').trim().slice(0,128) || 'OMP session';
+      let threadId: number;
+      if (target.kind === 'existing') {
+        threadId = target.threadId;
+        if (deps.options.store.getTopic({botId:deps.id,destination:topicDestination(chatId,threadId)})) return;
+      } else {
+        const icon = task !== undefined && !worktree ? (await deps.getIconIds()).running : undefined;
+        check();
+        const topic = await deps.bot.api.createForumTopic(chatId,title,icon ? {icon_custom_emoji_id:icon} : {});
+        threadId = topic.message_thread_id;
+        check();
       }
-      if (worktree) {
-        const sourceKey = this.dependencies.skillKey(ctx);
-        const destinationKey = {
-          ...sourceKey,
-          destination: topicDestination(session.chatId, session.threadId),
-        };
-        for (const skill of this.dependencies.options.store.getPendingSkills(sourceKey))
-          this.dependencies.options.store.addPendingSkill(destinationKey, skill);
-        this.dependencies.options.store.clearPendingSkills(sourceKey);
-      }
-      if (!attached && task === undefined && proposedSkills.topicSkills.length)
-        this.dependencies.options.store.setNewTopicSkills(session.id, proposedSkills.topicSkills);
-      if (task !== undefined && ctx.message)
-        for (const original of this.dependencies.albumContexts(ctx))
-          if (original.message && original.message.message_id !== ctx.message.message_id)
-            this.dependencies.options.store.recordPromptMessageAlias(session.id, ctx.message.message_id, original.message.message_id);
-      await replyTo(
-        ctx,
-        contextDestination(ctx),
-        `Topic created: https://t.me/c/${String(session.chatId).replace(/^-100/, '')}/${session.threadId}`,
+      const skillKey: PendingSkillKey = {botId:deps.id,destination,userId};
+      const session = deps.options.store.createSession(
+        {botId:deps.id,chatId,threadId,instanceId,cwd},title,
+        attached ? {kind:'attached',instanceId:attached.hostId,sessionId:attached.sessionId} : {kind:'managed'},
         {
-          reply_parameters: {
-            message_id: ctx.message!.message_id,
-            allow_sending_without_reply: true,
-          },
-          link_preview_options: { is_disabled: true },
+          preparation:'topic',
+          onAdmitted:!worktree && task !== undefined
+            ? () => deps.options.store.consumePendingSkills(skillKey,skills.names) : undefined,
+          prompt:!worktree && (task !== undefined || automaticWorktree || preparations.length)
+            ? {messageId,userId,authorityUserId:actor,content:task ?? {text:''},
+                preparation:{automaticWorktree,extensions:preparations}} : undefined,
         },
       );
-      await this.dependencies.announce(session);
-      const source = ctx.message;
-      const reply = source?.reply_to_message;
-      // Topic-creation replies are routing metadata, not forwardable context.
-      // TDLib rejects service content in MessageContent.cpp::can_forward_message_content:
-      // https://github.com/tdlib/td/blob/master/td/telegram/MessageContent.cpp
-      if (task !== undefined && reply && !reply.forum_topic_created && reply.message_id !== source?.message_thread_id) {
-        await forwardTo(
-          this.dependencies.bot.api,
-          topicDestination(session.chatId, session.threadId),
-          ctx.chat!.id,
-          reply.message_id,
-        );
-      }
-      if (task !== undefined)
-        for (const original of this.dependencies.albumContexts(ctx)) {
-          if (!original.message) continue;
-          const forwarded = await forwardTo(
-            this.dependencies.bot.api,
-            topicDestination(session.chatId, session.threadId),
-            ctx.chat!.id,
-            original.message.message_id,
-          );
-          this.dependencies.options.store.recordPromptMessageAlias(session.id, source!.message_id, forwarded.message_id);
+      try {
+        reservation?.bind(session.id);
+        if (worktree) {
+          const text = await deps.options.runtime.worktree(session,task?.text || undefined);
+          deps.options.store.setSessionCwd(session.id,session.cwd);
+          await sendTo(deps.bot.api,topicDestination(chatId,threadId),`🌳 ${codeHtml(text)}`,{parse_mode:'HTML'});
+          const destinationKey = {...skillKey,destination:topicDestination(chatId,threadId)};
+          for (const skill of deps.options.store.getPendingSkills(skillKey))
+            deps.options.store.addPendingSkill(destinationKey,skill);
+          deps.options.store.clearPendingSkills(skillKey);
         }
-      await this.dependencies.setTopicStatus(session, task !== undefined ? 'running' : 'unknown');
-      if (!this.dependencies.options.store.promptQueue.has(session.id)) await this.dependencies.listen(session);
+        if (!attached && (task === undefined || worktree) && skills.topicSkills.length)
+          deps.options.store.setNewTopicSkills(session.id,skills.topicSkills);
+        if (task !== undefined && !worktree)
+          for (const id of origin.messageIds)
+            if (id !== messageId) deps.options.store.recordPromptMessageAlias(session.id,messageId,id);
+        if (!manual) {
+          await sendTo(deps.bot.api,destination,`Topic created: https://t.me/c/${String(chatId).replace(/^-100/,'')}/${threadId}`,{
+            reply_parameters:{message_id:messageId,allow_sending_without_reply:true},
+            link_preview_options:{is_disabled:true},
+          });
+        }
+        await deps.announce(session);
+        if (!manual) {
+          const topic = topicDestination(chatId,threadId);
+          if (task !== undefined && !worktree) {
+            if (origin.quoteMessageId !== undefined) await forwardTo(deps.bot.api,topic,chatId,origin.quoteMessageId);
+            for (const id of origin.messageIds) {
+              const forwarded = await forwardTo(deps.bot.api,topic,chatId,id);
+              deps.options.store.recordPromptMessageAlias(session.id,messageId,forwarded.message_id);
+            }
+          }
+          await deps.setTopicStatus(session,task !== undefined && !worktree ? 'running' : 'unknown');
+          if (!deps.options.store.promptQueue.has(session.id)) await deps.listen(session);
+        } else await deps.refreshTopicStatus(session);
+      } finally {
+        deps.options.store.finishSessionPreparation(session.id);
+      }
+      await deps.drainPrompts(session);
     } finally {
-      this.dependencies.options.store.finishSessionPreparation(session.id);
+      reservation?.release();
     }
-    await this.dependencies.drainPrompts(session);
   }
 }

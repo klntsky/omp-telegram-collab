@@ -1,10 +1,85 @@
 import type { DatabaseSync } from 'node:sqlite';
+import type { PendingPromptContent } from '../shared/contracts.js';
+import { topicDestination } from '../shared/topic-destination.js';
+import type { PromptExtension } from './telegram-commands.js';
+import type { SessionStartRequest } from './bot/session-start.js';
+
+interface LegacyFolderMessage {
+  message_id:number;
+  message_thread_id?:number;
+  chat:{id:number};
+  from:{id:number};
+  reply_to_message?:{message_id:number;forum_topic_created?:unknown};
+}
+interface LegacyFolderUpdate {
+  message?:LegacyFolderMessage;
+  callback_query?:{from:{id:number}};
+}
+interface LegacyFolderPayload {
+  source:LegacyFolderUpdate;
+  authority?:LegacyFolderUpdate;
+  albums?:LegacyFolderUpdate[];
+  token:string; revision:number; state:unknown; messageId:number; expires:number;
+  instanceId:number; defaultDir:string; options:string[];
+  continuation: {
+    kind:'prompt'|'proposal'|'topic'|'manual';
+    content?:PendingPromptContent; task?:PendingPromptContent;
+    extensions?:PromptExtension[]; worktree?:boolean; proposalMode?:boolean;
+    skills:{names:string[];topicSkills:string[]}|string[];
+    title?:string; name?:string;
+  };
+}
+
+// Only schema-14 waits contain Telegram snapshots and raw prompt/proposal text.
+// Convert once, transactionally, rather than teaching the runtime to reconstruct
+// Context or to guess whether an already prepared topic task needs skill prefixes.
+function upgradeFolderPayloads(db: DatabaseSync): void {
+  const update = db.prepare('UPDATE folder_requests SET payload=? WHERE bot_id=? AND token=?');
+  for (const row of db.prepare("SELECT bot_id,token,payload FROM folder_requests WHERE status IN ('waiting','claimed','interrupted')").all()) {
+    const legacy = JSON.parse(String(row.payload)) as LegacyFolderPayload;
+    const message = legacy.source.message!;
+    const destination = topicDestination(message.chat.id,message.message_thread_id);
+    const continuation = legacy.continuation;
+    const manual = continuation.kind === 'manual';
+    if (manual && destination.kind !== 'topic') throw new Error('Manual session requires a topic');
+    const skills = Array.isArray(continuation.skills)
+      ? {names:[],topicSkills:continuation.skills} : continuation.skills;
+    const extensions = continuation.extensions ?? [];
+    let task = continuation.kind === 'topic' ? continuation.task : continuation.content;
+    if (task && !task.text.trim() && !task.images?.length && !task.documents?.length) task = undefined;
+    if (task && !continuation.worktree && continuation.kind !== 'topic') {
+      const names = [...new Set([...skills.topicSkills,...skills.names,
+        ...extensions.flatMap(extension => extension.kind === 'skill' ? [extension.name] : [])])];
+      if (names.length) task = {...task,text:`${names.map(name => `/skill:${name}`).join(' ')}\n\n${task.text}`};
+    }
+    const reply = message.reply_to_message;
+    const start: SessionStartRequest = {
+      origin:{destination,userId:message.from.id,messageId:message.message_id,
+        messageIds:legacy.albums?.flatMap(update => update.message ? [update.message.message_id] : []) ?? [message.message_id],
+        quoteMessageId:reply && !reply.forum_topic_created && reply.message_id !== message.message_thread_id ? reply.message_id : undefined},
+      instanceId:legacy.instanceId,
+      target:manual && destination.kind === 'topic'
+        ? {kind:'existing',threadId:destination.threadId,name:continuation.title!}
+        : {kind:'new',name:continuation.name},
+      task,extensions,skills,worktree:continuation.worktree ?? false,proposalMode:continuation.proposalMode,
+    };
+    update.run(JSON.stringify({token:legacy.token,revision:legacy.revision,state:legacy.state,
+      messageId:legacy.messageId,expires:legacy.expires,start,
+      authorityUserId:legacy.authority?.message?.from.id ?? legacy.authority?.callback_query?.from.id,
+      settings:{instanceId:legacy.instanceId,defaultDir:legacy.defaultDir,options:legacy.options}}),row.bot_id,row.token);
+  }
+}
 
 const replySchema = `
 CREATE TABLE replies (id INTEGER PRIMARY KEY AUTOINCREMENT,session_id TEXT NOT NULL REFERENCES sessions(id),omp_session_id TEXT NOT NULL,entry_id TEXT NOT NULL,parent_entry_id TEXT,parts TEXT NOT NULL,reply_to INTEGER,generation INTEGER NOT NULL,next_part INTEGER NOT NULL DEFAULT 0,state TEXT NOT NULL CHECK(state IN ('pending','done')),error TEXT,UNIQUE(session_id,omp_session_id,entry_id));
 CREATE TABLE IF NOT EXISTS reply_cooldowns (session_id TEXT PRIMARY KEY REFERENCES sessions(id) ON DELETE CASCADE,retry_after INTEGER NOT NULL);`;
 
+const folderSchema = `
+CREATE TABLE IF NOT EXISTS folder_requests(bot_id INTEGER NOT NULL,token TEXT NOT NULL,status TEXT NOT NULL,payload TEXT NOT NULL,diagnostic TEXT,PRIMARY KEY(bot_id,token));
+CREATE TABLE IF NOT EXISTS folder_entries(bot_id INTEGER NOT NULL,chat_id INTEGER NOT NULL,thread_id INTEGER NOT NULL,message_id INTEGER NOT NULL,PRIMARY KEY(bot_id,chat_id,thread_id,message_id));`;
+
 const schema = `
+      ${folderSchema}
       CREATE TABLE IF NOT EXISTS groups (bot_id INTEGER NOT NULL,chat_id INTEGER NOT NULL,PRIMARY KEY(bot_id,chat_id));
       CREATE TABLE IF NOT EXISTS bot_status_topics (bot_id INTEGER NOT NULL,chat_id INTEGER NOT NULL,thread_id INTEGER NOT NULL CHECK(thread_id>1),PRIMARY KEY(bot_id,chat_id));
       CREATE TABLE IF NOT EXISTS detached_topics (bot_id INTEGER NOT NULL,chat_id INTEGER NOT NULL,thread_id INTEGER NOT NULL,PRIMARY KEY(bot_id,chat_id,thread_id));
@@ -79,7 +154,7 @@ export function initializeDatabase(db: DatabaseSync): void {
   db.exec('BEGIN IMMEDIATE');
   try {
     const version = Number(db.prepare('PRAGMA user_version').get()!.user_version);
-    if (version !== 0 && version !== 10 && version !== 11 && version !== 12 && version !== 13)
+    if (version !== 0 && version !== 10 && version !== 11 && version !== 12 && version !== 13 && version !== 14 && version !== 15)
       throw new Error(`Unsupported database schema version ${version}`);
     if (version === 0) {
       const existing = db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' LIMIT 1").get();
@@ -88,13 +163,17 @@ export function initializeDatabase(db: DatabaseSync): void {
     }
     if (version === 10 || version === 11) upgradeReplies(db, version);
     db.exec(promptQueueSchema);
-    if (version !== 13) {
+    if (version !== 13 && version !== 14 && version !== 15) {
       // Disk and Collab wire ancestry differ for the same native entry. Retain
       // all delivery/provenance data while removing the obsolete identity fields.
       // https://github.com/can1357/oh-my-pi/blob/main/packages/coding-agent/src/collab/host.ts#L153-L169
       db.exec('ALTER TABLE message_anchors DROP COLUMN parent_entry_id');
       db.exec('ALTER TABLE replies DROP COLUMN parent_entry_id');
-      db.exec('PRAGMA user_version=13');
+    }
+    if (version !== 15) {
+      db.exec(folderSchema);
+      if (version !== 0) upgradeFolderPayloads(db);
+      db.exec('PRAGMA user_version=15');
     }
     db.exec('COMMIT');
   } catch (error) {

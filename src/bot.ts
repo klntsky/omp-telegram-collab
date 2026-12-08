@@ -84,6 +84,7 @@ async applyTermination(): Promise<void> {
     if (!this.options.config.terminated) { this.termination = undefined; return; }
     this.termination ??= (async () => {
       this.components.admission.clear();
+      this.components.folders.invalidate();
       const sessions = this.options.store.listSessions();
       for (const session of sessions) {
         this.options.store.promptQueue.cancel(session.id);
@@ -121,6 +122,7 @@ initialize(): Promise<void> {
     if (!this.bot.isInited()) this.bot.botInfo = await this.bot.api.getMe(this.apiAbort.signal);
     this.options.store.recoverSessionPreparations(this.id);
     this.options.store.promptQueue.recoverSubmissions(this.id);
+    this.components.folders.start();
     await this.components.menus.syncCommandMenus();
     await this.components.entries.syncSessionEntries();
     if (refreshTermination(this.options.config)) await this.applyTermination();
@@ -222,6 +224,7 @@ async start(onReady?: () => void): Promise<void> {
     pending.push(cleanup(() => this.polling?.controller.abort()));
     pending.push(cleanup(() => this.components.worker.close()));
     pending.push(cleanup(() => this.components.replies.close()));
+    pending.push(cleanup(() => this.components.folders.close()));
     pending.push(cleanup(() => Promise.all(this.components.owners.disposeAll().map(completion => cleanup(() => completion)))));
     pending.push(cleanup(() => this.components.connections.delivery.close()));
     pending.push(cleanup(() => this.components.maintenance.stopTimers()));

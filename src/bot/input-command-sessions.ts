@@ -1,3 +1,5 @@
+import { capturePromptOrigin } from './session-start.js';
+import type { TopicCreation } from './topic-creation.js';
 import { contextDestination, replyTo } from '../telegram-destination.js';
 import { codeHtml, preHtml } from '../telegram-html.js';
 import type { Context } from 'grammy';
@@ -16,12 +18,12 @@ export interface InputCommandSessionsDependencies {
   dropListener(id: string, reason?: string): void;
   forkSession(ctx: Context, source: TopicSession): Promise<void>;
   listen(session: TopicSession, binding?: HostBinding, beforeMutation?: () => Promise<void>, existingOnly?: boolean, recoverClosed?: boolean): Promise<CollabConnection>;
-  newSession(ctx: Context, task?: PromptContent, attached?: { hostId: string; sessionId: string; instanceId: number; cwd: string; }, name?: string, accepted?: () => void, worktree?: boolean, authority?: Context, extensions?: readonly PromptExtension[], reservation?: { bind(id: string): void; }, cwd?: string, proposedSkills?: { names: string[]; topicSkills: string[]; }): Promise<void>;
+  attachSession: TopicCreation['attachSession'];
   config: BotOptions['config'];
   runtime: BotOptions['runtime'];
   store: BotOptions['store'];
   requireSessionAssignment(session: TopicSession): void;
-  routePrompt(ctx: Context, content: PromptContent, session?: TopicSession, extensions?: readonly PromptExtension[], worktree?: boolean, frozenSkills?: { names: string[]; topicSkills: string[]; }, cwd?: string): Promise<void>;
+  routePrompt(ctx: Context, content: PromptContent, session?: TopicSession, extensions?: readonly PromptExtension[], worktree?: boolean, frozenSkills?: { names: string[]; topicSkills: string[]; }): Promise<void>;
   sessionMarkup(session: TopicSession): { inline_keyboard: { text: string; url: string; }[][]; };
 }
 
@@ -84,9 +86,8 @@ export async function inputCommandSessions(deps: InputCommandSessionsDependencie
         const instanceId = deps.assignedId(ctx.chat.id);
         const cwd = deps.assignedCwd(ctx.chat.id);
         const binding = await deps.runtime.attach(match[1]!, cwd);
-        await deps.newSession(
-          ctx,
-          undefined,
+        await deps.attachSession(
+          capturePromptOrigin(ctx),
           { hostId: binding.instanceId, sessionId: binding.sessionId, instanceId, cwd },
           match[2] ?? 'Attached OMP session',
         );

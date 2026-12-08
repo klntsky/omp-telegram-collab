@@ -123,6 +123,9 @@ export class Store {
   clearPendingSkills(key: PendingSkillKey): void {
     this.db.prepare('DELETE FROM pending_skills WHERE bot_id=? AND chat_id=? AND thread_id=? AND user_id=?').run(key.botId, key.destination.chatId, storedThreadId(key.destination), key.userId);
   }
+  consumePendingSkills(key: PendingSkillKey, names: readonly string[]): void {
+    this.db.prepare('DELETE FROM pending_skills WHERE bot_id=? AND chat_id=? AND thread_id=? AND user_id=? AND name IN (SELECT value FROM json_each(?))').run(key.botId, key.destination.chatId, storedThreadId(key.destination), key.userId, JSON.stringify(names));
+  }
   getSkillCatalog(instanceId: number): Array<{ name: string; description: string }> | undefined {
     const row = this.db.prepare('SELECT skills FROM skill_catalogs WHERE instance_id=?').get(instanceId);
     return row ? JSON.parse(String(row.skills)) as Array<{ name: string; description: string }> : undefined;

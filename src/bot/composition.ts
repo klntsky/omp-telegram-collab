@@ -1,3 +1,4 @@
+import { contextDestination } from '../telegram-destination.js';
 import { BotMaintenance } from './maintenance.js';
 import { BotAuthorization } from './authorization.js';
 import { SessionConnections } from './connection.js';
@@ -33,6 +34,9 @@ import type { BotInput } from './input.js';
 import { WorktreeCleanup } from './worktree-cleanup.js';
 import { ReplyDelivery } from './reply-delivery.js';
 
+// This composition root intentionally exceeds 400 lines: splitting its deferred
+// cross-owner wiring would hide initialization order behind forwarding modules.
+
 export interface LifecycleDependencies {
  id(): number; stopped(): boolean; apiAbort: TelegramAbortController;
  fail(error: unknown): void;
@@ -52,16 +56,12 @@ export interface BotComponents {
   capacity: CapacityAdmission;
   entries: SessionEntries;
   admission: PromptAdmission;
+  folders: FolderSelection;
   worker: PromptWorker;
   replies: ReplyDelivery;
   input: BotInput;
 }
 
-/**
- * This composition root intentionally exceeds the default line budget to keep
- * lifecycle-sharing dependencies visible as one graph instead of scattered wiring.
- * Owners receive only operational dependencies; closures preserve live state.
- */
 export function createBotComponents(options: BotOptions, bot: Bot<Context>, lifecycle: LifecycleDependencies): BotComponents {
   const maintenance: BotMaintenance = new BotMaintenance({
     bot: bot,
@@ -222,14 +222,12 @@ export function createBotComponents(options: BotOptions, bot: Bot<Context>, life
     dropListener: connections.dropListener.bind(connections),
     ready: authorization.ready.bind(authorization),
   });
-  const folders: FolderSelection = new FolderSelection({
-    botId: lifecycle.id.bind(lifecycle),
-    config: options.config,
-    assignedId: authorization.assignedId.bind(authorization),
-    authorize: authorization.authorize.bind(authorization),
-    currentAdmin: authorization.currentAdmin.bind(authorization),
-    admissionEpoch: () => admission.epoch,
-    stopped: lifecycle.stopped.bind(lifecycle),
+  const folders = new FolderSelection({
+    db:options.store.db,bot,config:options.config,
+    botId:lifecycle.id.bind(lifecycle),stopped:lifecycle.stopped.bind(lifecycle),
+    assignedId:authorization.assignedId.bind(authorization),authorize:authorization.authorize.bind(authorization),
+    isAdmin:authorization.isAdmin.bind(authorization),
+    resume:(request,cwd,authorityUserId) => creation.startSession(request,cwd,authorityUserId),
   });
   const panelStore: SettingsPanelStore = new SettingsPanelStore({
     id: lifecycle.id.bind(lifecycle),
@@ -263,8 +261,6 @@ export function createBotComponents(options: BotOptions, bot: Bot<Context>, life
     requireSessionAssignment: authorization.requireSessionAssignment.bind(authorization),
     assignedId: authorization.assignedId.bind(authorization),
     settingsAccess: panelStore.access.bind(panelStore),
-    authorize: authorization.authorize.bind(authorization),
-    currentAdmin: authorization.currentAdmin.bind(authorization),
   });
   const preparation: PromptPreparation = new PromptPreparation({
     options: options,
@@ -276,7 +272,7 @@ export function createBotComponents(options: BotOptions, bot: Bot<Context>, life
     currentAdmin: authorization.currentAdmin.bind(authorization),
     requireSessionAssignment: authorization.requireSessionAssignment.bind(authorization),
     dropListener: connections.dropListener.bind(connections),
-    replyPresetText: presets.replyPresetText.bind(presets),
+    replyPresetText:(ctx,text,code) => presets.replyPresetText(contextDestination(ctx),text,code),
   });
   const capacity: CapacityAdmission = new CapacityAdmission({
     options: options,
@@ -285,6 +281,7 @@ export function createBotComponents(options: BotOptions, bot: Bot<Context>, life
     stopped: lifecycle.stopped.bind(lifecycle),
     epoch: () => admission.epoch,
     currentAdmin: authorization.currentAdmin.bind(authorization),
+    isAdmin:authorization.isAdmin.bind(authorization),
     authorize: authorization.authorize.bind(authorization),
     sessionAssigned: authorization.sessionAssigned.bind(authorization),
     assignedId: authorization.assignedId.bind(authorization),
@@ -292,7 +289,7 @@ export function createBotComponents(options: BotOptions, bot: Bot<Context>, life
     folderSettings: folders.folderSettings.bind(folders),
     listen: async (session) => { await connections.listen(session); },
     drainPrompts: session => worker.drain(session),
-    routePrompt: (ctx, content, session, extensions, worktree, skills, cwd) => admission.routePrompt(ctx, content, session, extensions, worktree, skills, cwd),
+    startSession:(request,cwd,authorityUserId) => creation.startSession(request,cwd,authorityUserId),
   });
   const entries: SessionEntries = new SessionEntries({
     options: options,
@@ -308,20 +305,19 @@ export function createBotComponents(options: BotOptions, bot: Bot<Context>, life
     get id() { return lifecycle.id(); },
     get admissionEpoch() { return admission.epoch; },
     get stopped() { return lifecycle.stopped(); },
-    authorize: authorization.authorize.bind(authorization),
-    currentAdmin: authorization.currentAdmin.bind(authorization),
+    capacity,
+    choosePromptPreset:presets.choosePromptPreset.bind(presets),
+    replyPresetText:presets.replyPresetText.bind(presets),
+    usersCanProposePrompts:authorization.usersCanProposePrompts.bind(authorization),
+    allMessagesArePrompts:authorization.allMessagesArePrompts.bind(authorization),
     folderSettings: folders.folderSettings.bind(folders),
     assignedId: authorization.assignedId.bind(authorization),
-    assignedCwd: authorization.assignedCwd.bind(authorization),
     chooseFolder: folders.chooseFolder.bind(folders),
     getIconIds: owners.getIconIds.bind(owners),
     createsTopicWorktrees: authorization.createsTopicWorktrees.bind(authorization),
-    skillKey: skills.key.bind(skills),
-    defaultNewTopicSkills: preparation.defaultNewTopicSkills.bind(preparation),
-    // Input routing needs this owner first; resolve album membership only during dispatch.
-    albumContexts: ctx => input.albumContexts(ctx),
     announce: entries.announce.bind(entries),
     setTopicStatus: activity.setTopicStatus.bind(activity),
+    refreshTopicStatus:activity.refreshTopicStatus.bind(activity),
     listen: connections.listen.bind(connections),
     drainPrompts: session => worker.drain(session),
   });
@@ -396,19 +392,16 @@ export function createBotComponents(options: BotOptions, bot: Bot<Context>, life
     sessionAssigned: authorization.sessionAssigned.bind(authorization),
     requireSessionAssignment: authorization.requireSessionAssignment.bind(authorization),
     assignedId: authorization.assignedId.bind(authorization),
-    assignedCwd: authorization.assignedCwd.bind(authorization),
     usersCanProposePrompts: authorization.usersCanProposePrompts.bind(authorization),
     allMessagesArePrompts: authorization.allMessagesArePrompts.bind(authorization),
     folderSettings: folders.folderSettings.bind(folders),
-    chooseFolder: folders.chooseFolder.bind(folders),
     skillKey: skills.key.bind(skills),
     defaultNewTopicSkills: preparation.defaultNewTopicSkills.bind(preparation),
-    renderPresetPanel: presets.renderPresetPanel.bind(presets),
-    replyPresetText: presets.replyPresetText.bind(presets),
-    newSession: creation.newSession.bind(creation),
+    choosePromptPreset:presets.choosePromptPreset.bind(presets),
+    startSession:creation.startSession.bind(creation),
     drainPrompts: session => worker.drain(session),
     // Admission is constructed before input routing; do not bind an uninitialized owner.
-    albumContexts: ctx => input.albumContexts(ctx),
+    albumContexts:ctx => input.albumContexts(ctx),
   });
   const status: BotStatus = new BotStatus({
     config: options.config,
@@ -430,5 +423,5 @@ export function createBotComponents(options: BotOptions, bot: Bot<Context>, life
     authorizeSession: authorization.authorizeSession.bind(authorization),
   });
   const { input }: { input: BotInput } = composeInputRouter({ options, bot, lifecycle, skills, questions, admission, worker, authorization, capacity, folders, settings, presets, panelStore, setup, status, entries, titles, owners, preparation, connections, activity, maintenance, recovery, detach, menus, fork, creation, receipts, cleanup });
-  return { maintenance, authorization, connections, owners, recovery, menus, questions, presets, capacity, entries, admission, worker, replies, input };
+  return { maintenance, authorization, connections, owners, recovery, menus, questions, presets, capacity, entries, admission, folders, worker, replies, input };
 }
