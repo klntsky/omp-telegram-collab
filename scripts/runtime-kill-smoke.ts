@@ -10,8 +10,9 @@ import { promisify } from 'node:util';
 import * as pty from '@lydell/node-pty';
 import type { AppConfig, TopicSession } from '../shared/contracts.js';
 import { OmpRuntime } from '../src/runtime.js';
-import { startLocalRelay } from './local-relay.js';
+import { startLocalRelay } from '../src/local-relay.js';
 import { writeConfig } from '../src/config.js';
+import { logEvent } from '../src/logging.js';
 
 const execute = promisify(execFile);
 
@@ -45,7 +46,7 @@ export async function verifyRuntimeKill(directory: string, executable: string, r
     omp: {
       executable,
       args: ['--no-extensions', '--no-skills', '--no-rules', '--no-context-files', '--no-title'],
-      maxSessions: 2, startupTimeoutMs: 60000, relayUrl,
+      maxSessions: 2, startupTimeoutMs: 60000,
     },
   };
   writeConfig(config);
@@ -179,7 +180,7 @@ export default pi=>pi.registerCommand('kill-hold',{description:'Hold a local com
     await runtime.kill(managed);
     await retiring;
     assert.equal(await alive(resumedLifecycle.pid), false, 'kill must safely supersede concurrent graceful retirement');
-    console.log('PASS actual OMP recovered graceful stop, forceful busy attached kill, recovered managed kill, exact-history resume, identity refusal, unrelated-host isolation, startup cancellation, and concurrent retirement.');
+    logEvent('info', 'runtime-kill-verified', { directory, checks: ['recovered-stop', 'attached-kill', 'managed-kill', 'history-resume', 'identity-refusal', 'host-isolation', 'startup-cancellation', 'concurrent-retirement'] });
   } finally {
     if (attached && !terminalExited) await runtime.kill(attached).catch(() => {});
     if (terminal && !terminalExited) {
@@ -198,7 +199,7 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
   const relay = await startLocalRelay();
   try {
     await verifyRuntimeKill(directory, process.env.OMP_EXECUTABLE ?? 'omp', relay.url);
-    console.log('No model prompt or live Telegram API request was sent.');
+    logEvent('info', 'runtime-kill-smoke-completed', { modelRequests: 0, telegramRequests: 0 });
   } finally {
     await relay.close();
     await rm(directory, { recursive: true, force: true });

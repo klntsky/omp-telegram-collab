@@ -1,5 +1,12 @@
 import { type ChildProcess } from 'node:child_process';
 import type { HostBinding } from '../../shared/contracts.js';
+export class SessionRetiringError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'SessionRetiringError';
+  }
+}
+
 export class SessionCapacityError extends Error {
   constructor(readonly limit: number) {
     super(`OMP session limit (${limit}) reached. Ask in the topic to approve more capacity, then rejoin.`);
@@ -12,13 +19,6 @@ export class SessionTitleUnsupportedError extends Error {
     super(message);
     this.name = 'SessionTitleUnsupportedError';
   }
-}
-
-export interface ForkTarget {
-  ompSessionId: string;
-  entryId: string;
-  parentEntryId: string | null;
-  kind: 'assistant' | 'collab-prompt';
 }
 
 export interface RegistryHost {
@@ -37,6 +37,7 @@ export interface DurableBinding {
   sessionId: string;
   sessionFile: string;
   cwd: string;
+  removedWorktree?: true;
 }
 
 export interface ManagedHost {

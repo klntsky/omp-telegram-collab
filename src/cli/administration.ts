@@ -126,7 +126,7 @@ export class Administration {
   show(config: AppConfig, input?: string): void {
     const entries = input === undefined ? config.instances : [this.instance(config, input)];
     if (!entries.length) { this.print('No instances configured.'); return; }
-    for (const instance of entries) this.print(`${instance.id}\t${instance.defaultDir}\n  chats: ${instance.chats.map(chat => `${chat.chatId} (bot ${chat.botId}, all_messages_are_prompts: ${chat.all_messages_are_prompts ?? true}, users_can_propose_prompts: ${chat.users_can_propose_prompts ?? false})`).join(', ') || '(none)'}`);
+    for (const instance of entries) this.print(`${instance.id}\t${instance.defaultDir}\n  chats: ${instance.chats.map(chat => `https://t.me/c/${String(chat.chatId).replace(/^-100/, '')}/1 (bot ${chat.botId}, all_messages_are_prompts: ${chat.all_messages_are_prompts ?? true}, users_can_propose_prompts: ${chat.users_can_propose_prompts ?? false})`).join(', ') || '(none)'}`);
   }
   async addChat(input: string, chatValue: string, botValue?: string, specifiedMode?: boolean, specifiedProposals?: boolean): Promise<void> {
     const config = this.load();
@@ -145,7 +145,7 @@ export class Administration {
       if (assignment) Object.assign(assignment, {all_messages_are_prompts, users_can_propose_prompts});
       else instance.chats.push({botId: bot.id, chatId, all_messages_are_prompts, users_can_propose_prompts});
       await this.save(config, config.dataDir, () => store.enrollGroup(bot.id, chatId));
-      this.print(`Connected ${String(chat.title ?? chatId)} (${chatId}) through @${String(me.username ?? bot.id)} (${bot.id}) to ${path}.`);
+      this.print(`Connected ${String(chat.title ?? 'forum')} (https://t.me/c/${String(chatId).replace(/^-100/, '')}/1) through @${String(me.username ?? bot.id)} (${bot.id}) to ${path}.`);
     } finally { store.close(); }
   }
   async approve(code: string, input: string | undefined, yes: boolean, specifiedMode?: boolean, specifiedProposals?: boolean, instanceValue?: string): Promise<void> {
@@ -159,7 +159,7 @@ export class Administration {
       const bot = await this.selectBot(config, String(pending.botId));
       const {chat, me} = await this.verifyForum(bot, pending.chatId);
       await this.requesterAdmin(bot, pending.chatId, pending.userId);
-      this.print(`Verified bot @${String(me.username ?? bot.id)} (${bot.id})\nVerified forum ${String(chat.title ?? pending.chatId)} (${pending.chatId})\nVerified requester ${pending.userId}, current group administrator.`);
+      this.print(`Verified bot @${String(me.username ?? bot.id)} (${bot.id})\nVerified forum ${String(chat.title ?? 'forum')} (https://t.me/c/${String(pending.chatId).replace(/^-100/, '')}/1)\nVerified requester ${pending.userId}, current group administrator.`);
       if (input !== undefined && instanceValue !== undefined) throw new Error('Choose --instance ID or --path PATH, not both.');
       let target = instanceValue ?? input;
       if (!target && this.interactive) {
@@ -257,11 +257,6 @@ export class Administration {
     if (options.has('omp-arg') || options.has('clear-omp-args')) config.omp.args = options.get('omp-arg') ?? [];
     if (options.has('max-sessions')) config.omp.maxSessions = integer(one(options, 'max-sessions')!, 'Maximum sessions');
     if (options.has('startup-timeout-ms')) config.omp.startupTimeoutMs = integer(one(options, 'startup-timeout-ms')!, 'Startup timeout');
-    if (options.has('relay-url')) {
-      const relay = one(options, 'relay-url')!;
-      if (relay === '-' || relay === '') delete config.omp.relayUrl;
-      else config.omp.relayUrl = relay;
-    }
     await this.save(config, previousDataDir);
     this.print(`Service configuration saved to ${config.configPath}.`);
     if (interactive && !config.bots.length) await this.botAdd(new Map());

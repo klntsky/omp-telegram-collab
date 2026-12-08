@@ -1,3 +1,4 @@
+import { logEvent } from '../logging.js';
 import { GrammyError } from 'grammy';
 import { AbortController as TelegramAbortController } from 'abort-controller';
 import type { TopicSession } from '../../shared/contracts.js';
@@ -102,7 +103,7 @@ export class TopicMetadataOwners {
     )
       return 'unknown';
     const status = this.deps.options.store.getSession(session.id)?.status;
-    if (status === 'open' && this.deps.options.store.hasPendingInitialTask(session.id)) return 'running';
+    if (status === 'open' && this.deps.options.store.promptQueue.has(session.id)) return 'running';
     const activity = owner.activity;
     const closed = this.closedSessions.get(session.id);
     if (
@@ -212,7 +213,7 @@ export class TopicMetadataOwners {
             at: Date.now(),
             error,
           };
-          console.warn(`Could not synchronize topic ${field} (${session.id}).`, error);
+          logEvent('warn', 'could-not-synchronize-topic', {botId: session.botId, sessionId: session.id, chatId: session.chatId, threadId: session.threadId, field, message: `Could not synchronize topic ${field} (${session.id}).`, error});
         },
       );
       return result;

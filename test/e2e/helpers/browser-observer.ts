@@ -13,7 +13,7 @@ import { bounded } from './async.js';
 import type { CollaborationTest } from './collaboration-fixture.js';
 
 export async function observeBrowser(t: TestContext, app: CollaborationTest, session: TopicSession, options: {
-  interruptSetup?: () => void;
+  interruptSetup?: () => void | Promise<void>;
 } = {}) {
   const signal = AbortSignal.any([t.signal, AbortSignal.timeout(120000)]);
   const publicUrl = 'https://mini-app.example';
@@ -22,7 +22,7 @@ export async function observeBrowser(t: TestContext, app: CollaborationTest, ses
     bots: app.config.bots.map(bot => ({ ...bot, miniAppShortName: 'e2e' })),
   };
   let interruptSetup = options.interruptSetup;
-  const recovery = {phases: new Set<ConnectionPhase>(), interruptedSetupFailure: undefined as unknown};
+  const recovery = {phases: new Set<ConnectionPhase>()};
   const service = app.service;
   const server = createServer({ config, bots: [{
     id: service.id, token: service.token,
@@ -33,13 +33,8 @@ export async function observeBrowser(t: TestContext, app: CollaborationTest, ses
     async ensureMirroring(...args) {
       const interrupt = interruptSetup;
       interruptSetup = undefined;
-      interrupt?.();
-      try {
-        return await service.ensureMirroring(...args);
-      } catch (error) {
-        if (interrupt) recovery.interruptedSetupFailure = error;
-        throw error;
-      }
+      await interrupt?.();
+      return service.ensureMirroring(...args);
     },
   }], store: app.store, runtime: app.runtime });
   const sockets = new Set<WebSocket>();
@@ -62,21 +57,19 @@ export async function observeBrowser(t: TestContext, app: CollaborationTest, ses
     generation, userId: account.id,
     displayName: String(account.id), authDate: Math.floor(Date.now() / 1000),
   }, app.telegram.bot.token);
-  app.omp.registerSecret(credential);
   async function authenticate(requestSignal = signal) {
     const response = await fetch(`${origin}/api/session`, {
       method: 'POST', headers: { 'content-type': 'application/json' }, signal: requestSignal,
       body: JSON.stringify({ botId: app.telegram.bot.id, sessionId: session.id, initData: credential, credential, generation }),
     });
     if (!response.ok) {
-      const diagnostic = await response.text();
+      const diagnostic = `Session authentication failed with HTTP ${response.status}`;
       // Match authorizeSession in web/src/lib/telegram.ts so this fixture cannot
       // recover across an access denial or invalidated session generation.
       if ([401, 403, 404, 409].includes(response.status)) throw new SessionAccessError(diagnostic, response.status);
       throw new Error(diagnostic);
     }
     const result = z.object({ ticket: z.string(), displayName: z.string() }).parse(await response.json());
-    app.omp.registerSecret(result.ticket);
     return result;
   }
   async function socket() {

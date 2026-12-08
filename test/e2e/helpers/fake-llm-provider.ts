@@ -5,7 +5,7 @@ import { z } from 'zod';
 import { bounded } from './async.js';
 
 export type FakeLlmStep =
-  | { type: 'text'; text: string }
+  | { type: 'text'; text: string; barrier?: Promise<void> }
   | { type: 'tool'; id: string; name: string; arguments: Record<string, unknown> }
   | { type: 'await-abort' };
 
@@ -62,8 +62,32 @@ export async function startFakeLlmProvider(options: {
     const metadata = {
       method: request.method,
       path: request.url,
-      headers: { ...request.headers, authorization: request.headers.authorization ? '[REDACTED]' : undefined },
+      headers: { 'content-type': request.headers['content-type'], 'content-length': request.headers['content-length'], accept: request.headers.accept },
     };
+    // Native endpoint detection probes the public OpenAI catalog before sending completions.
+    // https://github.com/can1357/oh-my-pi/blob/main/packages/catalog/src/discovery/openai-compatible.ts (fetchOpenAICompatibleModels)
+    if (request.method === 'GET' && request.url === '/v1/models') {
+      options.log('fake-llm-request', { ...metadata, body: rawBody });
+      if (rawBody !== '') throw new Error('Fake LLM protocol error: model catalog request must have no body');
+      // Discovery subprocesses exit after probing; close their idle HTTP sockets
+      // here so process teardown cannot reset a pooled connection as a test failure.
+      response.writeHead(200, { 'content-type': 'application/json', connection: 'close' });
+      response.end(JSON.stringify({
+        object: 'list',
+        data: ['e2e-model', 'e2e-alternate'].map(id => ({ id, object: 'model', created: 0, owned_by: 'e2e' })),
+      }));
+      return;
+    }
+    // endpointProbePlan also fingerprints these engine-specific routes. This OpenAI-only
+    // server has none of them; return real 404s, but keep unrecognized requests fatal.
+    // https://github.com/can1357/oh-my-pi/blob/main/packages/catalog/src/compat/endpoint-detection.ts (endpointProbePlan)
+    if (request.method === 'GET' && ['/', '/.well-known/serviceinfo', '/live', '/v1/cluster/auth', '/v1/system/info', '/version'].includes(request.url ?? '')) {
+      options.log('fake-llm-request', { ...metadata, body: rawBody });
+      if (rawBody !== '') throw new Error('Fake LLM protocol error: endpoint probe must have no body');
+      response.writeHead(404, { 'content-type': 'application/json', connection: 'close' });
+      response.end(JSON.stringify({ error: { message: 'Not found', type: 'invalid_request_error' } }));
+      return;
+    }
     let body: unknown;
     try {
       body = JSON.parse(rawBody);
@@ -134,6 +158,7 @@ export async function startFakeLlmProvider(options: {
       return;
     }
     scenario.started.resolve();
+    if (step.type === 'text' && step.barrier) await step.barrier;
     if (step.type === 'text') {
       chunk({ content: step.text });
     } else {

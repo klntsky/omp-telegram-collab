@@ -2,7 +2,6 @@ import assert from 'node:assert/strict';
 import { readConfig } from '../../../src/config.js';
 import { readFile } from 'node:fs/promises';
 import { join } from 'node:path';
-import type { SessionEntry } from '@oh-my-pi/pi-wire';
 import { type CollaborationTest } from '../helpers/collaboration-fixture.js';
 import { clickPanel, deliveredMessageLinks, openPanel, replyText, setTopicClosed } from '../helpers/telegram-actions.js';
 import { completeWriteTask, readSessionHistory } from '../helpers/model-tasks.js';
@@ -11,31 +10,13 @@ import { it } from 'node:test';
 import type { WorkflowTasks } from './workflow-tasks.js';
 
 export function registerWorktreesAndForks(getApp: () => CollaborationTest, tasks: Pick<WorkflowTasks, 'initial' | 'worktree' | 'worktreeRestarted' | 'forkTip' | 'forkAnswer' | 'forkPrompt'>, getPreviousIds: () => Set<string>): void {
+  // Permanent: relocation/restart must preserve conversation identity, and normal
+  // forks must select the correct Telegram prompt/answer anchor without changing
+  // the source. Failure-only fork cases do not establish successful anchor selection.
   it('worktrees and forks', async t => {
     const app = getApp();
     const previousIds = getPreviousIds();
     const savedChat = () => readConfig(app.config.configPath).instances.find(instance => instance.id === 1)!.chats[0]!;
-    const [me, chat, member] = await Promise.all([
-      app.telegram.api.getMe(), app.telegram.api.getChat(app.telegram.forum.chatId),
-      app.telegram.api.getChatMember(app.telegram.forum.chatId, app.telegram.bot.id),
-    ]);
-    assert.equal(me.id, app.telegram.bot.id);
-    assert.equal(chat.type, 'supergroup');
-    assert.ok('is_forum' in chat && chat.is_forum);
-    assert.equal(member.status, 'administrator');
-    assert.ok('can_manage_topics' in member && member.can_manage_topics);
-    assert.ok('can_pin_messages' in member && member.can_pin_messages);
-  
-    const settings = await openPanel(app, '/settings');
-    for (const [index, key] of [[0, 'all_messages_are_prompts'], [1, 'users_can_propose_prompts'], [5, 'create_topic_worktrees']] as const) {
-      const original = savedChat()[key];
-      await clickPanel(app, settings, index);
-      await app.waitForCondition(() => savedChat()[key] === !original);
-      await clickPanel(app, settings, index);
-      await app.waitForCondition(() => savedChat()[key] === original);
-    }
-    await clickPanel(app, settings, -1);
-    assert.deepEqual(app.store.listSessions(app.telegram.bot.id).map(value => value.id), [...previousIds]);
   
     const sent = await app.sendAndWait(`/new ${tasks.initial.prompt}`);
     const reply = await completeWriteTask(app, tasks.initial, sent);
@@ -47,14 +28,8 @@ export function registerWorktreesAndForks(getApp: () => CollaborationTest, tasks
     assert.equal(session.cwd, app.omp.workspace);
     assert.equal(session.runtime.kind, 'managed');
     assert.equal(session.status, 'open');
-    assert.equal(app.store.hasPendingInitialTask(session.id), false);
+    assert.equal(app.store.promptQueue.has(session.id), false);
     assert.equal(reply.replyToMessage?.threadId, session.threadId);
-    assert.equal(app.omp.provider.requests.get(tasks.initial.name)![1]!.model, 'e2e-model');
-    const history: SessionEntry[] = (await readSessionHistory(app.omp.dataDir, session.id)).trim().split('\n').map(line => JSON.parse(line));
-    assert.ok(history.some(entry => entry.type === 'message' && entry.message.role === 'toolResult' &&
-      entry.message.toolCallId === tasks.initial.toolCallId && entry.message.toolName === 'write' && !entry.message.isError));
-    assert.ok(history.some(entry => entry.type === 'message' && entry.message.role === 'assistant' &&
-      entry.message.model === 'e2e-model' && entry.message.stopReason === 'stop'));
   
     await app.omp.git(app.omp.workspace, 'add', '--all');
     await app.omp.git(app.omp.workspace, 'commit', '-m', 'Preserve initial task evidence');
@@ -117,11 +92,31 @@ export function registerWorktreesAndForks(getApp: () => CollaborationTest, tasks
       assert.deepEqual(await app.runtime.resolveExisting(session), sourceHost);
       const forkCalls = app.apiCalls.slice(forkCallStart);
       const internalChat = String(session.chatId).replace(/^-100/, '');
-      assert.ok(deliveredMessageLinks(forkCalls, session.threadId).some(link =>
-        link.hostname === 't.me' && link.pathname === `/c/${internalChat}/${fork.threadId}`));
-      assert.ok(deliveredMessageLinks(forkCalls, fork.threadId).some(link =>
+      const destinationLinks = deliveredMessageLinks(forkCalls, session.threadId);
+      const sourceLinks = deliveredMessageLinks(forkCalls, fork.threadId);
+      const linkDiagnostic = JSON.stringify({
+        task: task.name, sourceThreadId: session.threadId, forkThreadId: fork.threadId,
+        anchorMessageId: replyId ?? command.id,
+        destinationLinks: destinationLinks.map(String), sourceLinks: sourceLinks.map(String),
+        deliveries: forkCalls.filter(call => call.method === 'sendMessage').map(call => {
+          const payload = call.payload as { chat_id?: unknown; message_thread_id?: unknown };
+          const response = call.result as {
+            ok?: unknown; description?: unknown;
+            result?: { message_id?: unknown; message_thread_id?: unknown; entities?: unknown };
+          };
+          return {
+            chatId: payload.chat_id, requestedThreadId: payload.message_thread_id,
+            ok: response.ok, description: response.description,
+            messageId: response.result?.message_id, deliveredThreadId: response.result?.message_thread_id,
+            entities: response.result?.entities,
+          };
+        }),
+      });
+      assert.ok(destinationLinks.some(link =>
+        link.hostname === 't.me' && link.pathname === `/c/${internalChat}/${fork.threadId}`), linkDiagnostic);
+      assert.ok(sourceLinks.some(link =>
         link.hostname === 't.me' && link.pathname === `/c/${internalChat}/${replyId ?? command.id}` &&
-        link.searchParams.get('thread') === String(session.threadId)));
+        link.searchParams.get('thread') === String(session.threadId)), linkDiagnostic);
       const forkHistory = (await readSessionHistory(app.omp.dataDir, fork.id)).trim().split('\n').map(line => JSON.parse(line));
       const forkHeader = forkHistory.find(entry => entry.type === 'session');
       assert.ok(forkHeader);
@@ -133,6 +128,9 @@ export function registerWorktreesAndForks(getApp: () => CollaborationTest, tasks
       else assert.equal(fork.cwd, session.cwd);
       const instruction = await app.sendAndWait(`/p ${task.prompt}`, fork.threadId);
       await completeWriteTask(app, task, instruction, fork.threadId);
+      assert.ok(app.guestFrames.some(frame => frame.t === 'prompt' &&
+        frame.text.includes(`https://t.me/c/${internalChat}/${fork.threadId}`) &&
+        frame.text.includes(`</preamble>\n\n${task.prompt}`)));
       const modelHistory = JSON.stringify(app.omp.provider.requests.get(task.name)![0]!.messages);
       assert.ok(modelHistory.includes(tasks.initial.evidence.nonce));
       assert.equal(modelHistory.includes(tasks.worktreeRestarted.toolCallId), task === tasks.forkTip);

@@ -6,6 +6,7 @@ import type { BotOptions } from '../bot.js';
 import type { LifecycleDependencies } from './composition.js';
 import type { BotQuestions } from './questions.js';
 import type { PromptAdmission } from './prompt-admission.js';
+import type { PromptWorker } from './prompt-worker.js';
 import type { BotAuthorization } from './authorization.js';
 import type { CapacityAdmission } from './capacity-admission.js';
 import type { FolderSelection } from './folders.js';
@@ -27,11 +28,13 @@ import type { BotCommandMenus } from './command-menus.js';
 import type { SessionFork } from './session-fork.js';
 import type { TopicCreation } from './topic-creation.js';
 import type { PromptReceipts } from './prompts.js';
+import type { WorktreeCleanup } from './worktree-cleanup.js';
 
 interface RouterComponents {
  options: BotOptions; bot: Bot<Context>; lifecycle: LifecycleDependencies; skills: SkillPicker;
  questions: BotQuestions;
  admission: PromptAdmission;
+ worker: PromptWorker;
  authorization: BotAuthorization;
  capacity: CapacityAdmission;
  folders: FolderSelection;
@@ -53,10 +56,11 @@ interface RouterComponents {
  fork: SessionFork;
  creation: TopicCreation;
  receipts: PromptReceipts;
+ cleanup: WorktreeCleanup;
 }
 
 /** Composes the ordered input pipeline without giving operations a service-wide context. */
-export function composeInputRouter({ options, bot, lifecycle, skills, questions, admission, authorization, capacity, folders, settings, presets, panelStore, setup, status, entries, titles, owners, preparation, connections, activity, maintenance, recovery, detach, menus, fork, creation, receipts }: RouterComponents) {
+export function composeInputRouter({ options, bot, lifecycle, skills, questions, admission, worker, authorization, capacity, folders, settings, presets, panelStore, setup, status, entries, titles, owners, preparation, connections, activity, maintenance, recovery, detach, menus, fork, creation, receipts, cleanup }: RouterComponents) {
   const router: InputRouter = new InputRouter(
   {
     answerQuestion: questions.answerQuestion.bind(questions),
@@ -69,6 +73,7 @@ export function composeInputRouter({ options, bot, lifecycle, skills, questions,
     currentAdmin: authorization.currentAdmin.bind(authorization),
     folderCallback: folders.folderCallback.bind(folders),
     folderReply: folders.folderReply.bind(folders),
+    worktreeCleanupCallback: cleanup.callback.bind(cleanup),
     get id() { return lifecycle.id(); },
     openSettings: settings.open.bind(settings),
     config: options.config,
@@ -92,16 +97,17 @@ export function composeInputRouter({ options, bot, lifecycle, skills, questions,
     bot: bot,
     chooseFolder: folders.chooseFolder.bind(folders),
     closedSessions: owners.closedSessions,
-    createTopicWorktree: preparation.createTopicWorktree.bind(preparation),
     createsTopicWorktrees: authorization.createsTopicWorktrees.bind(authorization),
     currentAdmin: authorization.currentAdmin.bind(authorization),
     defaultNewTopicSkills: preparation.defaultNewTopicSkills.bind(preparation),
     delivery: connections.delivery,
     dropListener: connections.dropListener.bind(connections),
+    drainPrompts: worker.drain.bind(worker),
     folderSettings: folders.folderSettings.bind(folders),
     getIconIds: owners.getIconIds.bind(owners),
     get id() { return lifecycle.id(); },
     metadataOwners: owners.metadataOwners,
+    offerWorktreeCleanup: cleanup.offer.bind(cleanup),
     config: options.config,
     store: options.store,
     projectTopicTitle: titles.projectTopicTitle.bind(titles),
@@ -192,6 +198,7 @@ export function composeInputRouter({ options, bot, lifecycle, skills, questions,
     skillAliases: menus.skillAliases,
     botId: lifecycle.id.bind(lifecycle),
     stopped: lifecycle.stopped.bind(lifecycle),
+    fail: lifecycle.fail.bind(lifecycle),
     sessionAssigned: authorization.sessionAssigned.bind(authorization),
     sessionObservation: recovery.sessionObservation.bind(recovery),
     settingsReplyPanel: panelStore.replyPanel.bind(panelStore),

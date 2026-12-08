@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { InputMedia, type Message } from '@mtcute/node';
 import { z } from 'zod';
-import { readFileSync } from 'node:fs';
+import { readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import type { Store } from '../../../src/store.js';
 import type { OmpRuntime } from '../../../src/runtime.js';
@@ -15,12 +15,12 @@ export interface TelegramWorkflow {
   omp: { step<T>(name: string, action: () => Promise<T>): Promise<T> };
   store: Pick<Store, 'isEnrolled'>;
   send(text: string, threadId?: number): Promise<Message>;
-  waitForCondition(predicate: () => boolean): Promise<void>;
+  waitForCondition(predicate: () => boolean | Promise<boolean>, phase?: string, timeoutMs?: number): Promise<void>;
   sendAndWait(text: string, threadId?: number): Promise<Message>;
   waitForMessageHandled(messageId: number): Promise<void>;
 }
 export interface TelegramPanel {
-  kind: '/settings' | '/skills' | '/modelpreset' | 'question' | 'folder';
+  kind: '/settings' | '/skills' | '/modelpreset' | 'question' | 'folder' | 'worktree-cleanup';
   messageId: number;
   buttons: string[];
 }
@@ -91,35 +91,52 @@ export async function openPanel(app: TelegramWorkflow, command: '/settings' | '/
   return waitForPanel(app, command, command === '/skills' ? 'skills:add:' : command === '/modelpreset' ? 'preset:' : 'settings:', start, threadId);
 }
 
-export async function waitForPanel(app: TelegramWorkflow, kind: TelegramPanel['kind'], prefix: string, start: number, threadId?: number): Promise<TelegramPanel> {
-  let panel: z.infer<typeof panelCall> | undefined;
-  await app.waitForCondition(() => {
-    for (const call of app.apiCalls.slice(start)) {
-      const parsed = panelCall.safeParse(call);
-      if (parsed.success && parsed.data.payload.reply_markup.inline_keyboard.flat().some(button => button.callback_data?.startsWith(prefix))) {
-        panel = parsed.data;
-        return true;
-      }
-    }
-    return false;
+export function deliveredPanels(calls: TelegramWorkflow['apiCalls'], kind: TelegramPanel['kind'], prefix: string, threadId?: number): TelegramPanel[] {
+  return calls.flatMap(call => {
+    const parsed = panelCall.safeParse(call);
+    if (!parsed.success ||
+        (parsed.data.result.result.message_thread_id ?? parsed.data.payload.message_thread_id ?? 1) !== (threadId ?? 1)) return [];
+    const buttons = parsed.data.payload.reply_markup.inline_keyboard.flat().flatMap(button => button.callback_data ? [button.callback_data] : []);
+    return buttons.some(data => data.startsWith(prefix))
+      ? [{ kind, messageId: parsed.data.result.result.message_id, buttons }]
+      : [];
   });
-  assert.equal(panel!.result.result.message_thread_id ?? panel!.payload.message_thread_id ?? 1, threadId ?? 1);
-  return {
-    kind,
-    messageId: panel!.result.result.message_id,
-    buttons: panel!.payload.reply_markup.inline_keyboard.flat().flatMap(button => button.callback_data ? [button.callback_data] : []),
-  };
 }
 
-export async function clickPanel(app: TelegramWorkflow, panel: TelegramPanel, index: number, waitForEdit = true): Promise<void> {
+export async function waitForPanel(app: TelegramWorkflow, kind: TelegramPanel['kind'], prefix: string, start: number, threadId?: number): Promise<TelegramPanel> {
+  let panel: TelegramPanel | undefined;
+  await app.waitForCondition(() => {
+    panel = deliveredPanels(app.apiCalls.slice(start), kind, prefix, threadId)[0];
+    return panel !== undefined;
+  });
+  return panel!;
+}
+
+export async function submitCallback(app: TelegramWorkflow, panel: TelegramPanel, data: string | Uint8Array, client = app.telegram.user.client): Promise<void> {
+  await client.getCallbackAnswer({
+    chatId: app.telegram.forum.chatId, message: panel.messageId, data,
+  });
+}
+
+export async function waitForPanelRetired(app: TelegramWorkflow, panel: TelegramPanel, start: number): Promise<void> {
+  await app.waitForCondition(() => app.apiCalls.slice(start).some(call => {
+    const parsed = panelCall.safeParse(call);
+    return parsed.success && parsed.data.method === 'editMessageText' &&
+      parsed.data.result.result.message_id === panel.messageId &&
+      parsed.data.payload.reply_markup.inline_keyboard.length === 0;
+  }));
+}
+
+export async function clickPanel(app: TelegramWorkflow, panel: TelegramPanel, index: number, waitForEdit = true, client = app.telegram.user.client): Promise<void> {
   const start = app.apiCalls.length;
-  const [message] = await app.telegram.user.client.getMessages(app.telegram.forum.chat, [panel.messageId]);
+  const [message] = await client.getMessages(app.telegram.forum.chatId, [panel.messageId]);
   const markup = message?.raw._ === 'message' ? message.raw.replyMarkup : undefined;
   if (markup?._ !== 'replyInlineMarkup') throw new Error(`Telegram message ${panel.messageId} has no callback keyboard`);
   const buttons = markup.rows.flatMap(row => row.buttons.flatMap(button =>
     button.type._ === 'inlineButtonTypeCallback' ? [button.type.data] : []));
   const data = buttons.at(index)!;
-  await app.telegram.user.client.getCallbackAnswer({ chatId: app.telegram.forum.chat, message: panel.messageId, data });
+  assert.ok(data, `Telegram message ${panel.messageId} has no callback at index ${index}`);
+  await submitCallback(app, panel, data, client);
   if (!waitForEdit || (panel.kind !== '/settings' && panel.kind !== '/modelpreset') || index === -1) return;
   const editedPanel = z.object({ message_id: z.literal(panel.messageId), reply_markup: replyMarkup });
   await app.waitForCondition(() => {
@@ -151,10 +168,10 @@ export function sendDocument(app: TelegramWorkflow, fileName: string, bytes: Buf
   ));
 }
 
-export function sendDocumentAlbum(app: TelegramWorkflow, threadId: number, caption: string, files: readonly {name:string;bytes:Buffer}[]) {
+export function sendDocumentAlbum(app: TelegramWorkflow, threadId: number, caption: string | readonly string[], files: readonly {name:string;bytes:Buffer}[]) {
   const media = files.map((file, index) => ({
     ...InputMedia.document(file.bytes, {fileName:file.name, fileMime:'text/plain'}),
-    ...(index === 0 ? {caption} : {}),
+    ...(typeof caption === 'string' ? index === 0 ? {caption} : {} : {caption:caption[index]}),
   }));
   return app.omp.step('telegram.user.send-document-album', () =>
     app.telegram.user.client.sendMediaGroup(app.telegram.forum.chat, media, {threadId}));
@@ -167,11 +184,18 @@ export async function replyText(app: TelegramWorkflow, messageId: number, thread
 }
 
 export async function waitForEditor(app: TelegramWorkflow, start: number, threadId: number): Promise<number> {
-  const editorCall = z.object({
-    method: z.literal('sendMessage'),
-    payload: z.object({ message_thread_id: z.literal(threadId), reply_markup: z.object({ force_reply: z.literal(true) }) }),
-    result: z.object({ ok: z.literal(true), result: z.object({ message_id: z.number() }) }),
-  });
+  const editorCall = z.union([
+    z.object({
+      method: z.literal('sendMessage'),
+      payload: z.object({ message_thread_id: z.literal(threadId), reply_markup: z.object({ force_reply: z.literal(true) }) }),
+      result: z.object({ ok: z.literal(true), result: z.object({ message_id: z.number() }) }),
+    }),
+    z.object({
+      method: z.literal('editMessageText'),
+      payload: z.object({ message_id: z.number(), reply_markup: z.object({ force_reply: z.literal(true) }) }),
+      result: z.object({ ok: z.literal(true), result: z.object({ message_id: z.number(), message_thread_id: z.literal(threadId) }) }),
+    }),
+  ]);
   let messageId: number | undefined;
   await app.waitForCondition(() => {
     for (const call of app.apiCalls.slice(start)) {
@@ -184,6 +208,17 @@ export async function waitForEditor(app: TelegramWorkflow, start: number, thread
     return false;
   });
   return messageId!;
+}
+
+export async function waitForMessageDeleted(app: TelegramWorkflow, messageId: number): Promise<void> {
+  const deletion = z.object({
+    method: z.literal('deleteMessage'),
+    payload: z.object({ chat_id: z.literal(app.telegram.forum.chatId), message_id: z.literal(messageId) }),
+    result: z.object({ ok: z.literal(true), result: z.literal(true) }),
+  });
+  await app.waitForCondition(() => app.apiCalls.some(call => deletion.safeParse(call).success));
+  const [message] = await app.telegram.user.client.getMessages(app.telegram.forum.chat, [messageId]);
+  assert.equal(message, null);
 }
 
 interface LifecycleWorkflow extends TelegramWorkflow {
@@ -226,18 +261,18 @@ export async function setTopicClosed(app: LifecycleWorkflow, session: TopicSessi
 }
 
 export async function waitForBackgroundCompletion(app: {
-  omp: {logDirectory:string}; waitForCondition: TelegramWorkflow['waitForCondition'];
-}, phase: string): Promise<void> {
-  const since = Date.now();
-  await app.waitForCondition(() => {
-    const lines = readFileSync(join(app.omp.logDirectory, 'events.jsonl'), 'utf8').trimEnd().split('\n');
+  omp: {logDirectory:string; flushLogs(): Promise<void>}; waitForCondition: TelegramWorkflow['waitForCondition'];
+}, phase: string, options: {since?: number; timeoutMs?: number} = {}): Promise<void> {
+  const since = options.since ?? Date.now();
+  await app.waitForCondition(async () => {
+    await app.omp.flushLogs();
+    const lines = (await readFile(join(app.omp.logDirectory, 'events.jsonl'), 'utf8')).split('\n').slice(0, -1);
     for (let index = lines.length - 1; index >= 0; index--) {
       const entry = JSON.parse(lines[index]!);
       if (Date.parse(entry.time) < since) break;
-      const value = entry.data?.[0];
-      if (entry.event !== 'application.console.log' || typeof value !== 'string' || !value.startsWith('{"event":"bot-background",')) continue;
-      if (JSON.parse(value).phase === phase) return true;
+      if (entry.event !== 'application.log' || entry.data?.event !== 'bot-background') continue;
+      if (entry.data.phase === phase) return true;
     }
     return false;
-  });
+  }, `background ${phase} completion`, options.timeoutMs);
 }

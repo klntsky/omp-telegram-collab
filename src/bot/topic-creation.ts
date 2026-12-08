@@ -4,7 +4,9 @@ import type { TopicSession, PendingPromptContent, HostBinding } from '../../shar
 import type { BotOptions } from '../bot.js';
 import { contextDestination, replyTo, sendTo, forwardTo } from '../telegram-destination.js';
 import { topicDestination } from '../../shared/topic-destination.js';
-import { accessSync, constants, opendirSync, realpathSync } from 'node:fs';
+import { codeHtml } from '../telegram-html.js';
+import { constants } from 'node:fs';
+import { access, opendir, realpath } from 'node:fs/promises';
 import { refreshTermination } from '../config.js';
 import type { PromptExtension } from '../telegram-commands.js';
 import type { PendingSkillKey } from '../store.js';
@@ -23,16 +25,13 @@ export interface TopicCreationDependencies {
   chooseFolder(source: Context, authority: Context | undefined, continuation: FolderContinuation): Promise<boolean>;
   getIconIds(): Promise<Record<'running' | 'finished', string>>;
   createsTopicWorktrees(chatId: number): boolean;
-  createTopicWorktree(session: TopicSession, beforeMutation?: () => Promise<void>): Promise<void>;
-  requireSessionAssignment(session: TopicSession): void;
-  preparePrompt(ctx: Context, session: TopicSession, extensions: readonly PromptExtension[], authority: Context): Promise<void>;
   skillKey(ctx: Context): PendingSkillKey;
   defaultNewTopicSkills(chatId: number): string[];
   albumContexts(ctx: Context): readonly Context[];
   announce(session: TopicSession): Promise<void>;
   setTopicStatus(session: TopicSession, activity: TopicActivity): Promise<void>;
   listen(session: TopicSession, binding?: HostBinding, beforeMutation?: () => Promise<void>): Promise<unknown>;
-  sendInitial(session: TopicSession): Promise<void>;
+  drainPrompts(session: TopicSession): Promise<void>;
 }
 
 export class TopicCreation {
@@ -76,16 +75,18 @@ export class TopicCreation {
         .slice(0, 128) || 'OMP session';
     const initialIcon =
       task !== undefined && !worktree ? (await this.dependencies.getIconIds()).running : undefined;
+    if (cwd !== undefined) {
+      await (await opendir(cwd)).close();
+      await access(cwd,constants.R_OK | constants.X_OK);
+      if (await realpath(cwd) !== cwd) throw new Error('Managed working directory identity changed');
+    }
     if (!(await this.dependencies.currentAdmin(authority)))
       throw new Error('Administrator access changed before topic creation.');
-    if (this.dependencies.stopped || refreshTermination(this.dependencies.options.config)) throw new Error('The service is stopping');
-    if (epoch !== this.dependencies.admissionEpoch || folderFingerprint !== JSON.stringify(this.dependencies.folderSettings(ctx.chat!.id)))
-      throw new Error('Folder settings changed before topic creation. Send the command again.');
-    if (cwd !== undefined) {
-      opendirSync(cwd).closeSync();
-      accessSync(cwd,constants.R_OK | constants.X_OK);
-      if (realpathSync(cwd) !== cwd) throw new Error('Managed working directory identity changed');
-    }
+    if (this.dependencies.stopped || refreshTermination(this.dependencies.options.config) ||
+        epoch !== this.dependencies.admissionEpoch ||
+        this.dependencies.assignedId(ctx.chat!.id) !== instanceId ||
+        folderFingerprint !== JSON.stringify(this.dependencies.folderSettings(ctx.chat!.id)))
+      throw new Error('Folder settings, assignment, or service state changed before topic creation.');
     const topic = await this.dependencies.bot.api.createForumTopic(
       ctx.chat!.id,
       title,
@@ -102,48 +103,32 @@ export class TopicCreation {
       attached
         ? { kind: 'attached', instanceId: attached.hostId, sessionId: attached.sessionId }
         : { kind: 'managed' },
-      worktree || ((attached || automaticWorktree || extensions.length) && !task?.documents?.length) ? undefined : task,
-      ctx.from!.id,
-      authority.from!.id,
+      {
+        preparation: 'topic',
+        onAdmitted: !worktree && task !== undefined && accepted ? () => {
+          const store = this.dependencies.options.store;
+          const remaining = store.getPendingSkills(accepted.key).filter(name => !accepted.names.includes(name));
+          store.clearPendingSkills(accepted.key);
+          for (const name of remaining) store.addPendingSkill(accepted.key,name);
+        } : undefined,
+        prompt: !worktree && (task !== undefined || automaticWorktree || extensions.length)
+          ? {
+              messageId: ctx.message!.message_id,
+              userId: ctx.from!.id,
+              authorityUserId: authority.from!.id,
+              content: task ?? { text: '' },
+              preparation: { automaticWorktree, extensions: [...extensions] },
+            }
+          : undefined,
+      },
     );
-    this.dependencies.options.store.beginInitialTaskPreparation(session.id);
-    const durableDocumentSetup = Boolean(task?.documents?.length && !worktree && (automaticWorktree || extensions.length));
-    if (durableDocumentSetup) this.dependencies.options.store.setInitialDocumentSetup(session.id, {automaticWorktree, extensions:[...extensions]});
     try {
       reservation?.bind(session.id);
-      if (automaticWorktree && !durableDocumentSetup) {
-        await this.dependencies.authorize(ctx.chat!.id, ctx.from!.id);
-        if (!(await this.dependencies.currentAdmin(authority)))
-          throw new Error('Administrator access changed before worktree creation.');
-        await this.dependencies.createTopicWorktree(session);
-        if (task !== undefined && !extensions.length && !task.documents?.length) {
-          await this.dependencies.authorize(ctx.chat!.id, ctx.from!.id);
-          if (!(await this.dependencies.currentAdmin(authority))) throw new Error('Administrator access changed before initial task submission.');
-          this.dependencies.requireSessionAssignment(session);
-          this.dependencies.options.store.setInitialTask(session.id, task, ctx.from!.id, authority.from!.id);
-        }
-      }
-      if (extensions.length && !durableDocumentSetup) {
-        try {
-          await this.dependencies.preparePrompt(ctx, session, extensions, authority);
-        } catch (error) {
-          await replyTo(ctx, contextDestination(ctx), `Topic created: https://t.me/c/${String(session.chatId).replace(/^-100/, '')}/${session.threadId}`).catch(deliveryError => {
-            console.error('Could not deliver the created topic link after prompt preparation failed.', deliveryError);
-          });
-          throw error;
-        }
-        if (task !== undefined && !task.documents?.length) {
-          await this.dependencies.authorize(ctx.chat!.id, ctx.from!.id);
-          if (!(await this.dependencies.currentAdmin(authority))) throw new Error('Administrator access changed before initial task submission.');
-          this.dependencies.requireSessionAssignment(session);
-          this.dependencies.options.store.setInitialTask(session.id, task, ctx.from!.id, authority.from!.id);
-        }
-      }
       if (worktree) {
         const text = await this.dependencies.options.runtime.worktree(session, task?.text || undefined);
         this.dependencies.options.store.setSessionCwd(session.id, session.cwd);
         task = undefined;
-        await replyTo(ctx, topicDestination(session.chatId, session.threadId), `🌳 ${text}`);
+        await replyTo(ctx, topicDestination(session.chatId, session.threadId), `🌳 ${codeHtml(text)}`, { parse_mode: 'HTML' });
       }
       if (worktree) {
         const sourceKey = this.dependencies.skillKey(ctx);
@@ -157,14 +142,6 @@ export class TopicCreation {
       }
       if (!attached && task === undefined && proposedSkills.topicSkills.length)
         this.dependencies.options.store.setNewTopicSkills(session.id, proposedSkills.topicSkills);
-      if (accepted) {
-        const store = this.dependencies.options.store;
-        const remaining = store.getPendingSkills(accepted.key).filter(name => !accepted.names.includes(name));
-        store.clearPendingSkills(accepted.key);
-        for (const name of remaining) store.addPendingSkill(accepted.key,name);
-      }
-      if (task !== undefined && ctx.message)
-        this.dependencies.options.store.setInitialMessage(session.id, ctx.message.message_id);
       if (task !== undefined && ctx.message)
         for (const original of this.dependencies.albumContexts(ctx))
           if (original.message && original.message.message_id !== ctx.message.message_id)
@@ -207,10 +184,10 @@ export class TopicCreation {
           this.dependencies.options.store.recordPromptMessageAlias(session.id, source!.message_id, forwarded.message_id);
         }
       await this.dependencies.setTopicStatus(session, task !== undefined ? 'running' : 'unknown');
-      if (!durableDocumentSetup) await this.dependencies.listen(session);
+      if (!this.dependencies.options.store.promptQueue.has(session.id)) await this.dependencies.listen(session);
     } finally {
-      this.dependencies.options.store.finishInitialTaskPreparation(session.id);
+      this.dependencies.options.store.finishSessionPreparation(session.id);
     }
-    await this.dependencies.sendInitial(session);
+    await this.dependencies.drainPrompts(session);
   }
 }

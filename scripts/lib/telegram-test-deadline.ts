@@ -2,7 +2,9 @@ export const telegramTestTimeouts = {
   lease: 10_000,
   request: 30_000,
   authorization: 45_000,
-  provision: 90_000,
+  // Observed forum allocation rejects with FLOOD_WAIT_356. Budget that delay plus
+  // authorization and setup; ordinary API calls retain their shorter deadlines.
+  provision: 480_000,
   readiness: 60_000,
   expectation: 30_000,
   cleanup: 15_000,

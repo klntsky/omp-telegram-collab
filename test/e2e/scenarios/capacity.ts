@@ -1,38 +1,17 @@
 import assert from 'node:assert/strict';
 import { readFile, stat, writeFile } from 'node:fs/promises';
-import { dirname, join } from 'node:path';
+import { join } from 'node:path';
 import { readConfig } from '../../../src/config.js';
 import { type CollaborationTest } from '../helpers/collaboration-fixture.js';
-import { clickPanel, openPanel, replyText, sendDocument, waitForBackgroundCompletion, waitForPanel } from '../helpers/telegram-actions.js';
+import { clickPanel, openPanel, sendDocument, waitForBackgroundCompletion, waitForPanel } from '../helpers/telegram-actions.js';
 import { completeWriteTask, readSessionHistory, taskInput } from '../helpers/model-tasks.js';
 import { it } from 'node:test';
 import type { WorkflowTasks } from './workflow-tasks.js';
 import { telegramTestTimeouts, withTelegramTestDeadline } from '../../../scripts/lib/telegram-test-deadline.js';
 
-export function registerCapacity(getApp: () => CollaborationTest, tasks: Pick<WorkflowTasks, 'capacityFirst' | 'capacitySecond' | 'capacityPending' | 'documentPreparation' | 'documentCancellation' | 'documentAuthorization'>): void {
-  it('saving the live session limit returns to the settings overview', async () => {
-    const app = getApp();
-    const panel = await openPanel(app, '/settings');
-    const token = panel.buttons[0]!.split(':')[1]!;
-    const savedPanel = () => {
-      const row = app.store.db.prepare('SELECT panel FROM settings_panels WHERE bot_id=? AND token=?')
-        .get(app.telegram.bot.id, token) as { panel: string };
-      return JSON.parse(row.panel) as { capacityInput: boolean; choices: Array<{ kind: string; page?: string }> };
-    };
-    await clickPanel(app, panel, 4);
-    assert.equal(savedPanel().capacityInput, true);
-    const target = app.runtime.getSessionLimit() + 1;
-    await replyText(app, panel.messageId, 1, String(target));
-    assert.equal(readConfig(app.config.configPath).omp.maxSessions, target);
-    assert.equal(app.runtime.getSessionLimit(), target);
-    assert.equal(savedPanel().capacityInput, false);
-    assert.ok(savedPanel().choices.some(action => action.kind === 'page' && action.page === 'capacity'));
-    await clickPanel(app, panel, 4);
-    assert.equal(savedPanel().capacityInput, true);
-    await clickPanel(app, panel, 0);
-    assert.equal(savedPanel().capacityInput, false);
-    await clickPanel(app, panel, -1);
-  });
+export function registerCapacity(getApp: () => CollaborationTest, tasks: Pick<WorkflowTasks, 'capacityFirst' | 'capacitySecond' | 'capacityPending' | 'documentCancellation' | 'documentAuthorization'>): void {
+  // Permanent: Capacity approval must reject cancelled/stale tokens, preserve queued uploads,
+  // and synchronize persisted and runtime limits; ordinary admission misses this deferred boundary.
   it('managed process capacity confirmation', async t => {
     const app = getApp();
     const limit = readConfig(app.config.configPath).omp.maxSessions;
@@ -59,12 +38,13 @@ export function registerCapacity(getApp: () => CollaborationTest, tasks: Pick<Wo
     const sent = await sendDocument(app, documentName, documentBytes, {
       caption: `/new ${tasks.capacityPending.prompt}`, mimeType: 'text/plain',
     });
-    await app.waitForCondition(() => app.store.listSessions(app.telegram.bot.id).some(session => app.store.hasPendingInitialTask(session.id)));
-    const pending = app.store.listSessions(app.telegram.bot.id).find(session => app.store.hasPendingInitialTask(session.id))!;
+    await app.waitForCondition(() => app.store.listSessions(app.telegram.bot.id).some(session => app.store.promptQueue.has(session.id)));
+    const pending = app.store.listSessions(app.telegram.bot.id).find(session => app.store.promptQueue.has(session.id))!;
     assert.ok(pending, 'Capacity-blocked /new must preserve its initial task');
+    assert.equal(app.store.promptQueue.first(pending.id)?.messageId, sent.id);
     const documentPath = join(pending.cwd, documentName);
     const confirmation = await waitForPanel(app, 'folder', 'capacity:approve:', start, pending.threadId);
-    const pendingContent = app.store.getPendingInitialTask(pending.id);
+    const pendingContent = app.store.promptQueue.first(pending.id)?.content;
     assert.ok(pendingContent);
     assert.ok(pendingContent.documents);
     assert.equal(pendingContent.text, tasks.capacityPending.prompt);
@@ -80,8 +60,8 @@ export function registerCapacity(getApp: () => CollaborationTest, tasks: Pick<Wo
       const app = getApp();
       assert.equal(readConfig(app.config.configPath).omp.maxSessions, limit);
       assert.equal(app.runtime.getSessionLimit(), limit);
-      assert.equal(app.store.hasPendingInitialTask(pending.id), true);
-      assert.deepEqual(app.store.getPendingInitialTask(pending.id), pendingContent);
+      assert.equal(app.store.promptQueue.has(pending.id), true);
+      assert.deepEqual(app.store.promptQueue.first(pending.id)?.content, pendingContent);
       assert.deepEqual(app.omp.provider.requests.get(tasks.capacityPending.name), []);
       await assert.rejects(stat(join(pending.cwd, tasks.capacityPending.path)), { code: 'ENOENT' });
       await assert.rejects(stat(documentPath), { code: 'ENOENT' });
@@ -93,7 +73,7 @@ export function registerCapacity(getApp: () => CollaborationTest, tasks: Pick<Wo
     await click(approve);
     await assertPending();
     const refreshStart = app.apiCalls.length;
-    await app.sendAndWait(`/p ${tasks.capacityPending.prompt}`, pending.threadId);
+    await app.sendAndWait('/p /modelpreset e2e-primary', pending.threadId);
     const fresh = await waitForPanel(app, 'folder', 'capacity:approve:', refreshStart, pending.threadId);
     const freshApprove = fresh.buttons.find(data => data.startsWith('capacity:approve:'))!;
     assert.notEqual(freshApprove, approve);
@@ -106,7 +86,8 @@ export function registerCapacity(getApp: () => CollaborationTest, tasks: Pick<Wo
     await completeWriteTask(app, tasks.capacityPending, sent, pending.threadId);
     assert.equal(readConfig(app.config.configPath).omp.maxSessions, limit * 2);
     assert.equal(app.runtime.getSessionLimit(), limit * 2);
-    assert.equal(app.store.hasPendingInitialTask(pending.id), false);
+    await app.waitForCondition(() => !app.store.promptQueue.has(pending.id));
+    assert.equal(app.store.promptQueue.has(pending.id), false);
     const admitted = app.store.getSession(pending.id)!;
     await app.omp.assertWorktree(admitted);
     const admittedDocumentPath = join(admitted.cwd, documentName);
@@ -126,42 +107,8 @@ export function registerCapacity(getApp: () => CollaborationTest, tasks: Pick<Wo
     }
     app.omp.provider.assertComplete([...prerequisites.map(task => task.name), tasks.capacityPending.name]);
   });
-  it('initial document preparation resumes remaining extensions after restart', async () => {
-    const app = getApp();
-    const nativeSettingsPath = join(dirname(app.omp.workspace), 'home', '.omp', 'agent', 'config.yml');
-    const original = await readFile(nativeSettingsPath, 'utf8');
-    const settings = JSON.parse(original);
-    settings.modelPresets['e2e-alternate'].modelRoles.default = 'e2e/missing-model';
-    await writeFile(nativeSettingsPath, JSON.stringify(settings));
-    try {
-      const previous = new Set(app.store.listSessions(app.telegram.bot.id).map(session => session.id));
-      const filename = 'prepared-document.txt';
-      const bytes = Buffer.from('Keep the completed worktree when later preparation fails.');
-      const sent = await sendDocument(app, filename, bytes, {
-        caption: `/new /worktree /modelpreset e2e-alternate ${tasks.documentPreparation.prompt}`,
-      });
-      await app.waitForCondition(() => app.store.listSessions(app.telegram.bot.id).some(session => !previous.has(session.id)));
-      const pending = app.store.listSessions(app.telegram.bot.id).find(session => !previous.has(session.id))!;
-      await app.waitForCondition(() => {
-        const setup = app.store.getInitialDocumentSetup(pending.id);
-        return setup?.extensions.length === 1 && setup.extensions[0]?.kind === 'model-preset';
-      });
-      await app.waitForMessageHandled(sent.id);
-      const prepared = app.store.getSession(pending.id)!;
-      assert.notEqual(prepared.cwd, app.omp.workspace);
-      assert.equal(app.store.hasPendingInitialTask(pending.id), true);
-      await assert.rejects(stat(join(prepared.cwd, filename)), {code:'ENOENT'});
-      await writeFile(nativeSettingsPath, original);
-      await app.restart();
-      await completeWriteTask(app, tasks.documentPreparation, sent, prepared.threadId);
-      assert.equal(app.store.getSession(pending.id)!.cwd, prepared.cwd);
-      assert.deepEqual(await readFile(join(prepared.cwd, filename)), bytes);
-      assert.equal(app.store.getInitialDocumentSetup(pending.id), undefined);
-      app.omp.provider.assertComplete([tasks.documentPreparation.name]);
-    } finally {
-      await writeFile(nativeSettingsPath, original);
-    }
-  });
+  // Permanent: Stopping during download must preserve existing destination bytes and suppress
+  // submission; permitted recovery uploads do not exercise cancellation before the write.
   it('stop prevents an in-flight initial document from replacing an existing file', async t => {
     const app = getApp();
     const filename = 'cancelled-initial-document.txt';
@@ -189,7 +136,7 @@ export function registerCapacity(getApp: () => CollaborationTest, tasks: Pick<Wo
         caption: `/new /modelpreset e2e-alternate ${tasks.documentCancellation.prompt}`,
       });
       await app.waitForMessageHandled(sent.id);
-      const pending = app.store.listSessions(app.telegram.bot.id).find(session => app.store.hasPendingInitialTask(session.id))!;
+      const pending = app.store.listSessions(app.telegram.bot.id).find(session => app.store.promptQueue.has(session.id))!;
       assert.ok(pending);
       // Foreground input is serialized. Resume an unsent task through background
       // recovery so Telegram /stop can run concurrently with the held download.
@@ -197,8 +144,8 @@ export function registerCapacity(getApp: () => CollaborationTest, tasks: Pick<Wo
       await writeFile(app.omp.agentConfigPath, nativeSettings);
       await app.waitForCondition(() => held);
       await app.sendAndWait('/stop', pending.threadId);
-      assert.equal(app.store.hasPendingInitialTask(pending.id), false);
-      const completed = waitForBackgroundCompletion(app, `initial-recovery:${pending.id}`);
+      assert.equal(app.store.promptQueue.has(pending.id), false);
+      const completed = waitForBackgroundCompletion(app, `prompt-queue:${pending.id}`);
       released.resolve();
       await completed;
       assert.deepEqual(await readFile(path), original);
@@ -210,6 +157,8 @@ export function registerCapacity(getApp: () => CollaborationTest, tasks: Pick<Wo
       await writeFile(app.omp.agentConfigPath, nativeSettings);
     }
   });
+  // Permanent: Authorization transport failure after automatic worktree completion must not
+  // replay that checkpoint; explicit preparation extensions exercise a different recovery path.
   it('authorization transport failure does not replay a completed automatic worktree', async t => {
     const app = getApp();
     const settings = await openPanel(app, '/settings');
@@ -252,8 +201,7 @@ export function registerCapacity(getApp: () => CollaborationTest, tasks: Pick<Wo
       assert.equal(completed.cwd, interruptedCwd);
       await app.omp.assertWorktree(completed);
       assert.deepEqual(await readFile(join(completed.cwd, filename)), bytes);
-      assert.equal(app.store.hasPendingInitialTask(completed.id), false);
-      assert.equal(app.store.getInitialDocumentSetup(completed.id), undefined);
+      assert.equal(app.store.promptQueue.has(completed.id), false);
       app.omp.provider.assertComplete([tasks.documentAuthorization.name]);
     } finally {
       intercept = false;

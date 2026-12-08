@@ -2,7 +2,8 @@ import { randomUUID } from 'node:crypto';
 import { chmod, cp, lstat, mkdir, mkdtemp, readFile, readdir, realpath, rename, rm } from 'node:fs/promises';
 import path from 'node:path';
 import type { AppConfig, HostBinding, TopicSession } from '../../shared/contracts.js';
-import { type ForkTarget, type RegistryHost, type DurableBinding, type ManagedHost, type HostActivity } from './types.js';
+import { type RegistryHost, type DurableBinding, type ManagedHost, type HostActivity } from './types.js';
+import type { ForkTarget } from '../omp.js';
 import { privateFile, writeBinding, readHeader } from './files.js';
 import { record, errno } from './values.js';
 interface ForkDependencies {
@@ -52,6 +53,7 @@ export function createFork(deps: ForkDependencies): RuntimeFork {
       await deps.acquire();
       assertSessions();
       const pin = await deps.readManagedBinding(source);
+      if (pin?.removedWorktree) throw new Error(`This session's worktree was deleted: ${pin.cwd}`);
       if (target && (!pin || target.ompSessionId !== pin.sessionId)) throw new Error('Fork anchor belongs to a different OMP conversation');
       if (!pin) {
         try {
@@ -124,7 +126,10 @@ export function createFork(deps: ForkDependencies): RuntimeFork {
         }
         if (target) {
           const selected = branch.find(entry => entry.id === target.entryId);
-          if (!selected || selected.parentId !== target.parentEntryId ||
+          // OMP's linkToWireAncestors rewrites wire parents, so only native
+          // active-branch ancestry can select the fork consistently.
+          // https://github.com/can1357/oh-my-pi/blob/main/packages/coding-agent/src/collab/host.ts#L153-L169
+          if (!selected ||
               (target.kind === 'assistant' ? !(selected.type === 'message' && record(selected.message) && selected.message.role === 'assistant')
                 : !(selected.type === 'custom_message' && selected.customType === 'collab-prompt'))) throw new Error('Fork anchor is not on the current active branch');
           if (target.kind === 'collab-prompt') {

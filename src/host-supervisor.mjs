@@ -1,6 +1,7 @@
 import * as pty from '@lydell/node-pty';
 import { closeSync, constants, fchmodSync, openSync, renameSync, statSync, writeSync } from 'node:fs';
 import { join } from 'node:path';
+import { acquireHostOwnership } from './host-ownership.mjs';
 
 const filename = join(process.env.OMP_TELEGRAM_SESSION_DIR, 'terminal.log');
 const limit = 1024 * 1024;
@@ -33,6 +34,8 @@ process.on('uncaughtException', error => {
   finally { process.exit(1); }
 });
 
+const owner = await acquireHostOwnership(process.env.OMP_TELEGRAM_SESSION_DIR);
+
 const [executable, ...args] = process.argv.slice(2);
 const terminal = pty.spawn(executable, args, {
   cwd: process.cwd(),
@@ -44,6 +47,7 @@ const terminal = pty.spawn(executable, args, {
 terminal.onData(log);
 terminal.onExit(event => {
   log(`\n--- OMP exited: code=${event.exitCode} signal=${event.signal ?? 'none'} ---\n`);
+  owner.close();
   closeSync(fd);
   process.exitCode = event.exitCode;
 });

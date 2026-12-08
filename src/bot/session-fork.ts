@@ -1,7 +1,9 @@
+import { logEvent } from '../logging.js';
 import type { Context, Bot } from 'grammy';
 import type { TopicSession, PromptContent, HostBinding } from '../../shared/contracts.js';
 import type { BotOptions } from '../bot.js';
 import { contextDestination, replyTo, sendTo, forwardTo } from '../telegram-destination.js';
+import type { ForkTarget } from '../omp.js';
 import { topicDestination } from '../../shared/topic-destination.js';
 import { refreshTermination } from '../config.js';
 export interface SessionForkDependencies {
@@ -19,6 +21,8 @@ export interface SessionForkDependencies {
   announce(session: TopicSession): Promise<void>;
   listen(session: TopicSession, binding?: HostBinding, beforeMutation?: () => Promise<void>): Promise<unknown>;
   dropListener(sessionId: string): void;
+  drainPrompts(session: TopicSession): Promise<void>;
+  stripTopicStatus(session: TopicSession, title: string): string;
 }
 
 export class SessionFork {
@@ -38,12 +42,12 @@ export class SessionFork {
         throw new Error('The source session changed before the fork completed');
     };
     await check();
-    let target: {ompSessionId:string;entryId:string;parentEntryId:string|null;kind:'assistant'|'collab-prompt'} | undefined;
+    const binding = await this.dependencies.options.runtime.existingBinding(source);
+    let target: ForkTarget | undefined;
     const replied = ctx.message?.reply_to_message;
     const reply = replied && !replied.forum_topic_created && replied.message_id !== source.threadId
       ? replied : undefined;
     if (reply) {
-      const binding = await this.dependencies.options.runtime.existingBinding(source);
       target = binding && this.dependencies.options.store.getMessageAnchor(source.id, binding.sessionId, source.chatId, reply.message_id);
       if (!target || reply.message_thread_id !== source.threadId)
         throw new Error('Reply to a persisted message in the current session to select a fork point.');
@@ -56,11 +60,13 @@ export class SessionFork {
     try {
       reservation = await this.dependencies.options.runtime.reserveSession(undefined, check);
       await check();
-      topic = await this.dependencies.bot.api.createForumTopic(source.chatId, source.name.slice(0, 128) || 'OMP session');
+      // Decorations belong to the source Git context, not the fork's human title.
+      const title = this.dependencies.stripTopicStatus(source, source.name);
+      topic = await this.dependencies.bot.api.createForumTopic(source.chatId, title.slice(0, 128) || 'OMP session');
       await check();
       destination = this.dependencies.options.store.createSession(
         {botId:this.dependencies.id,chatId:source.chatId,threadId:topic.message_thread_id,instanceId:source.instanceId,cwd:source.cwd},
-        source.name, {kind:'managed'}, undefined, ctx.from!.id, ctx.from!.id, 'fork',
+        title, {kind:'managed'}, {preparation:'fork'},
       );
       reservation.bind(destination.id);
       const destinationGeneration = this.dependencies.options.store.getSessionGeneration(destination.id);
@@ -80,7 +86,6 @@ export class SessionFork {
         await this.dependencies.createTopicWorktree(destination, beforeMutation);
       }
       await beforeMutation();
-      this.dependencies.options.store.finishInitialTaskPreparation(destination.id);
       prepared = true;
       await sendTo(this.dependencies.bot.api, topicDestination(destination.chatId, destination.threadId),
         `Forked from: https://t.me/c/${String(source.chatId).replace(/^-100/, '')}/${reply?.message_id ?? ctx.message!.message_id}?thread=${source.threadId}`,
@@ -94,14 +99,15 @@ export class SessionFork {
         this.dependencies.options.store.detachTopic({botId:this.dependencies.id,chatId:source.chatId,threadId:topic.message_thread_id});
         if (destination) this.dependencies.dropListener(destination.id);
         await replyTo(ctx, contextDestination(ctx), `Topic created: https://t.me/c/${String(source.chatId).replace(/^-100/, '')}/${topic.message_thread_id}`).catch(deliveryError => {
-          console.error('Could not deliver the created topic link after fork preparation failed.', deliveryError);
+          logEvent('error', 'could-not-deliver-the-created-topic-link-after-fork-preparation-failed', {botId: source.botId, sessionId: source.id, chatId: source.chatId, threadId: topic?.message_thread_id, message: 'Could not deliver the created topic link after fork preparation failed.', error: deliveryError});
         });
       }
       throw error;
     } finally {
-      if (destination) this.dependencies.options.store.finishInitialTaskPreparation(destination.id);
+      if (destination) this.dependencies.options.store.finishSessionPreparation(destination.id);
       releaseSource();
       reservation?.release();
     }
+    if (destination) await this.dependencies.drainPrompts(destination);
   }
 }

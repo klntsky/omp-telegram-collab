@@ -18,6 +18,21 @@ function promptFingerprint(content: PromptContent): string {
 // Store alone owns connection initialization and closure.
 export class PromptLedger {
   constructor(private readonly db: DatabaseSync, private readonly getSession: (id: string) => TopicSession | undefined) {}
+  hasPromptHistory(sessionId: string): boolean {
+    // Decide whether to omit the first-prompt preamble from existing durable
+    // Telegram submissions, without maintaining a separate "preamble sent" flag.
+    // Pending or uncertain delivery may already have reached OMP; acceptance
+    // replaces the submission with a receipt, which survives host/service restarts.
+    // Receipt origin is independent of an exact Telegram reply anchor: OMP can
+    // shrink images in replication, making image correlation ambiguous. Inherited
+    // fork history has no local submission and must not suppress its new link.
+    // Upstream: serializeReplicatedEntry in https://github.com/klntsky/oh-my-pi/blob/b5ec5e33a5e4b9217ee8b5210e20de0abbbf4956/packages/coding-agent/src/collab/replication-shrink.ts
+    // initial_state tracks task claiming before delivery, not submission history,
+    // and ordinary prompts in manually created topics do not use that state.
+    return Boolean(this.db.prepare(
+      'SELECT 1 FROM prompt_submissions WHERE session_id=? UNION ALL SELECT 1 FROM prompt_receipts WHERE session_id=? AND submitted_locally=1 LIMIT 1',
+    ).get(sessionId, sessionId));
+  }
   recordPromptSubmission(
     sessionId: string,
     ompSessionId: string,
@@ -125,8 +140,8 @@ export class PromptLedger {
       const ambiguous = conflicting || pending?.state === 'ambiguous';
       const messageId = ambiguous ? undefined : pending?.message_id;
       this.db
-        .prepare('INSERT INTO prompt_receipts VALUES (?,?,?,?)')
-        .run(sessionId, anchor.ompSessionId, anchor.entryId, messageId ?? null);
+        .prepare('INSERT INTO prompt_receipts VALUES (?,?,?,?,?)')
+        .run(sessionId, anchor.ompSessionId, anchor.entryId, messageId ?? null, pending ? 1 : 0);
       if (typeof messageId === 'number') {
         const session = this.getSession(sessionId)!;
         const aliases = this.db.prepare('SELECT message_id FROM prompt_message_aliases WHERE session_id=? AND source_message_id=?').all(sessionId, messageId);
@@ -153,11 +168,10 @@ export class PromptLedger {
     this.db.prepare('INSERT OR IGNORE INTO prompt_message_aliases VALUES (?,?,?)').run(sessionId, sourceMessageId, messageId);
   }
   getMessageAnchor(sessionId: string, ompSessionId: string, chatId: number, messageId: number): MessageAnchor | undefined {
-    const row = this.db.prepare('SELECT entry_id,parent_entry_id,kind,part_index FROM message_anchors WHERE session_id=? AND omp_session_id=? AND chat_id=? AND message_id=?').get(sessionId, ompSessionId, chatId, messageId);
+    const row = this.db.prepare('SELECT entry_id,kind,part_index FROM message_anchors WHERE session_id=? AND omp_session_id=? AND chat_id=? AND message_id=?').get(sessionId, ompSessionId, chatId, messageId);
     return row ? {
       ompSessionId,
       entryId:String(row.entry_id),
-      parentEntryId:row.parent_entry_id === null ? null : String(row.parent_entry_id),
       kind:row.kind as MessageAnchor['kind'],
       partIndex:Number(row.part_index),
     } : undefined;
@@ -165,17 +179,14 @@ export class PromptLedger {
   recordMessageAnchor(sessionId: string, chatId: number, messageId: number, anchor: MessageAnchor): void {
     const previous = this.getMessageAnchor(sessionId, anchor.ompSessionId, chatId, messageId);
     if (previous) {
-      if (previous.entryId !== anchor.entryId || previous.parentEntryId !== anchor.parentEntryId ||
+      if (previous.entryId !== anchor.entryId ||
           previous.kind !== anchor.kind || previous.partIndex !== anchor.partIndex)
-        throw new Error(`Conflicting message anchor for session ${sessionId}, OMP session ${anchor.ompSessionId}, chat ${chatId}, message ${messageId}`);
+        throw new Error(`Conflicting message anchor for session ${sessionId}, OMP session ${anchor.ompSessionId}, https://t.me/c/${String(chatId).replace(/^-100/, '')}/${messageId}`);
       return;
     }
-    this.db.prepare('INSERT INTO message_anchors VALUES (?,?,?,?,?,?,?,?)')
-      .run(sessionId, anchor.ompSessionId, chatId, messageId, anchor.entryId, anchor.parentEntryId, anchor.kind, anchor.partIndex);
-  }
-  rememberReply(id: string, ompSessionId: string, entryId: string): boolean {
-    const result = this.db.prepare('INSERT OR IGNORE INTO replies VALUES (?,?,?)').run(id, ompSessionId, entryId);
-    return Number(result.changes) === 1;
+    this.db.prepare(`INSERT INTO message_anchors
+      (session_id,omp_session_id,chat_id,message_id,entry_id,kind,part_index) VALUES (?,?,?,?,?,?,?)`)
+      .run(sessionId, anchor.ompSessionId, chatId, messageId, anchor.entryId, anchor.kind, anchor.partIndex);
   }
   hasSnapshot(id: string): boolean {
     return Boolean(this.db.prepare('SELECT 1 FROM snapshot_baselines WHERE session_id=?').get(id));

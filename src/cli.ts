@@ -1,14 +1,16 @@
-import { stdout, stderr } from 'node:process';
+import { stdout } from 'node:process';
 import { resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { existsSync, realpathSync } from 'node:fs';
-import { Command, CommanderError, InvalidArgumentError, Option } from 'commander';
+import { Command, CommanderError, InvalidArgumentError } from 'commander';
 import { readConfig, defaultConfigPath } from './config.js';
 import { registerAdminCommands } from './cli-admin.js';
 import { notifyReload } from './cli/reload.js';
 import { joinSession } from './session-cli.js';
 import { startService } from './cli/service.js';
+import { parseTopicUrl } from './cli/topic-url.js';
 import { pollingFailureReported } from './cli/polling-failure.js';
+import { logEvent } from './logging.js';
 
 export async function main(argv = process.argv.slice(2)): Promise<void> {
   const program = new Command()
@@ -29,35 +31,20 @@ export async function main(argv = process.argv.slice(2)): Promise<void> {
     if (program.getOptionValueSource('config') === 'cli' && !existsSync(path))
       throw new Error(`Configuration does not exist: ${path}. Run omp-telegram-collab --config ${JSON.stringify(path)} setup.`);
     const service = await startService(path);
-    const shutdown = () => { void service.close().catch(error => { console.error('Shutdown failed:', error); process.exitCode = 1; }); };
+    const shutdown = () => { void service.close().catch(error => { logEvent('error', 'shutdown-failed', { message: 'Shutdown failed:', error }); process.exitCode = 1; }); };
     process.once('SIGINT', shutdown);
     process.once('SIGTERM', shutdown);
   };
   program.action(start);
-  program.command('start').description('Run the service in the foreground. Use Ctrl+C to shut it down.').action(start);
+  program.command('start').description('Start the bot').action(start);
   program.command('reload').description('Ask the running service to apply saved configuration.').action(async () => {
     const path = configPath();
     await notifyReload(readConfig(path));
     stdout.write(`Reload requested for ${path}\n`);
   });
-  program.command('session').description('Connect a local terminal to a topic session.')
-    .command('join').description('Join a session through the running service on this computer.')
-    .addOption(new Option('--chat <CHAT_ID>', 'Telegram supergroup ID').makeOptionMandatory().argParser((value: string, previous?: number) => {
-      if (previous !== undefined) throw new InvalidArgumentError('Specify --chat only once');
-      const id = Number(value);
-      if (!/^-\d+$/.test(value) || !Number.isSafeInteger(id) || id >= 0)
-        throw new InvalidArgumentError('Chat ID must be a negative safe integer.');
-      return id;
-    }))
-    .addOption(new Option('--topic <TOPIC_ID>', 'Session topic ID').makeOptionMandatory().argParser((value: string, previous?: number) => {
-      if (previous !== undefined) throw new InvalidArgumentError('Specify --topic only once');
-      const id = Number(value);
-      if (!/^\d+$/.test(value) || !Number.isSafeInteger(id) || id <= 1)
-        throw new InvalidArgumentError('Topic ID must be a safe integer greater than one.');
-      return id;
-    }))
-    .action(async (options: { chat: number; topic: number }) => {
-      await joinSession(options, configPath());
+  program.command('join <topic-url>').description('Continue a topic session in your terminal')
+    .action(async (topicUrl: string) => {
+      await joinSession(parseTopicUrl(topicUrl), configPath());
     });
   try {
     await program.parseAsync(argv, { from: 'user' });
@@ -70,7 +57,7 @@ export async function main(argv = process.argv.slice(2)): Promise<void> {
 
 if (process.argv[1] && import.meta.url === pathToFileURL(realpathSync(process.argv[1])).href) {
   void main().catch(error => {
-    if (!pollingFailureReported(error)) stderr.write(`${error instanceof Error ? error.message : 'Command failed'}\n`);
+    if (!pollingFailureReported(error)) logEvent('error', 'command-failed', { message: 'Command failed', error });
     process.exitCode = 1;
   });
 }

@@ -1,5 +1,5 @@
 import type { FolderContinuation } from './folder-requests.js';
-import { contextDestination, replyTo } from '../telegram-destination.js';
+import { logEvent } from '../logging.js';
 import type { Bot, Context } from 'grammy';
 import type { TopicSession } from '../../shared/contracts.js';
 import type { InputIntent } from '../telegram-input.js';
@@ -21,18 +21,19 @@ export interface InputLifecycleDependencies {
   bot: Bot<Context>;
   chooseFolder(source: Context, authority: Context | undefined, continuation: FolderContinuation): Promise<boolean>;
   closedSessions: Map<string, { generation: number; settled: boolean; pending?: Promise<void>; }>;
-  createTopicWorktree(session: TopicSession, beforeMutation?: () => Promise<void>): Promise<void>;
   createsTopicWorktrees(chatId: number): boolean;
   currentAdmin(ctx: Context): Promise<boolean>;
   defaultNewTopicSkills(chatId: number): string[];
   delivery: TelegramDelivery;
   dropListener(id: string, reason?: string): void;
+  drainPrompts(session: TopicSession): Promise<void>;
   folderSettings(chatId: number): { instanceId: number; defaultDir: string; options: string[]; };
   getIconIds(): Promise<Record<KnownTopicActivity, string>>;
   readonly id: number;
   metadataOwners: Map<string, SessionMetadataOwner>;
   config: BotOptions['config'];
   store: BotOptions['store'];
+  offerWorktreeCleanup(session: TopicSession): Promise<void>;
   projectTopicTitle(session: TopicSession, title: string, active: () => boolean): Promise<void>;
   refreshTopicStatus(session: TopicSession): Promise<void>;
   runBackground(phase: string, operation: (signal: AbortSignal) => Promise<void>, signal?: AbortSignal): Promise<void>;
@@ -53,10 +54,6 @@ export async function routeLifecycle(deps: InputLifecycleDependencies, ctx: Mess
     if (detached && topicLifecycle) return true;
     if (message.forum_topic_created && destination.kind === 'topic') {
       if (!session) {
-        if (deps.folderSettings(ctx.chat.id).options.length > 1) {
-          await replyTo(ctx,destination,'Use /new with a task to choose a runtime folder before creating a managed session.');
-          return true;
-        }
         const title = message.forum_topic_created.name;
         const defaultSkills = deps.defaultNewTopicSkills(ctx.chat.id);
         await deps.chooseFolder(ctx,undefined,{kind:'manual',title,skills:defaultSkills});
@@ -80,7 +77,7 @@ export async function routeLifecycle(deps: InputLifecycleDependencies, ctx: Mess
           deps.store.setPendingSessionTitle(session.id, title);
           const revision = ++source.revision;
           const generation = deps.store.getSessionGeneration(session.id);
-          void deps.projectTopicTitle(
+          await deps.projectTopicTitle(
             session,
             title,
             () =>
@@ -94,7 +91,7 @@ export async function routeLifecycle(deps: InputLifecycleDependencies, ctx: Mess
           void metadata.name.observe(edited.name);
           void deps.applySessionTitle(session).catch((error) => {
             if (deps.stopped || deps.config.terminated || !deps.sessionAssigned(session)) return;
-            console.warn(`Could not synchronize session title (${session.id}).`, error);
+            logEvent('warn', 'could-not-synchronize-session-title', {botId: session.botId, sessionId: session.id, chatId: session.chatId, threadId: session.threadId, message: `Could not synchronize session title (${session.id}).`, error});
             deps.sessionObservation(session.id).failure = {
               operation: 'Topic title synchronization',
               at: Date.now(),
@@ -125,7 +122,7 @@ export async function routeLifecycle(deps: InputLifecycleDependencies, ctx: Mess
                   deps.metadataOwners.get(session.id)?.metadata === metadata &&
                   deps.sessionAssigned(session) &&
                   deps.store.getSessionGeneration(session.id) === metadata.generation) {
-                console.warn(`Could not synchronize topic icon (${session.id}).`, error);
+                logEvent('warn', 'could-not-synchronize-topic-icon', {botId: session.botId, sessionId: session.id, chatId: session.chatId, threadId: session.threadId, message: `Could not synchronize topic icon (${session.id}).`, error});
                 deps.sessionObservation(session.id).failure = {
                   operation: 'Topic icon synchronization',
                   at: Date.now(),
@@ -150,10 +147,7 @@ export async function routeLifecycle(deps: InputLifecycleDependencies, ctx: Mess
             () => !deps.stopped && deps.sessionAssigned(session),
           )
           .catch((error) => {
-            console.warn(
-              `Could not delete topic edit notice (${session.id}, ${message.message_id}).`,
-              error,
-            );
+            logEvent('warn', 'could-not-delete-topic-edit-notice', {botId: session.botId, sessionId: session.id, chatId: session.chatId, threadId: session.threadId, messageId: message.message_id, message: `Could not delete topic edit notice (${session.id}, https://t.me/c/${String(session.chatId).replace(/^-100/, '')}/${message.message_id}).`, error});
           });
       }
       return true;
@@ -163,10 +157,13 @@ export async function routeLifecycle(deps: InputLifecycleDependencies, ctx: Mess
         deps.store.updateSession(session.id, { status: 'closed' });
         deps.store.advanceSessionGeneration(session.id);
       }
-      deps.store.cancelInitialTask(session.id);
+      deps.store.promptQueue.cancel(session.id);
       deps.invalidateSession(session.id, 'This topic is closed. Reopen it explicitly to connect.');
       deps.dropListener(session.id);
-      void deps.runBackground(`close:${session.id}`, () => deps.windDownClosedSession(session));
+      void deps.runBackground(`close:${session.id}`, async () => {
+        await deps.windDownClosedSession(session);
+        await deps.offerWorktreeCleanup(session);
+      });
       return true;
     }
     if (session && 'forum_topic_reopened' in message) {

@@ -1,5 +1,7 @@
+import { logEvent } from '../logging.js';
 import { randomBytes } from 'node:crypto';
-import { accessSync, constants, mkdirSync, opendirSync, realpathSync, statSync } from 'node:fs';
+import { constants } from 'node:fs';
+import { access, mkdir, opendir, realpath, stat } from 'node:fs/promises';
 import { dirname, isAbsolute, normalize, resolve } from 'node:path';
 import { Context, type Bot } from 'grammy';
 import type { DatabaseSync } from 'node:sqlite';
@@ -73,10 +75,10 @@ export class FolderSelection {
       const path = resolve(settings.defaultDir,settings.options[0]!);
       let cwd: string | undefined;
       try {
-        cwd = this.resolveFolder(path,false);
+        cwd = await this.resolveFolder(path,false);
         request.state = {kind:'create',path};
       } catch (error) {
-        console.error('Runtime folder selection failed.',error);
+        logEvent('error', 'runtime-folder-selection-failed', {botId:this.dependencies.botId(),chatId:source.chat?.id,message:'Runtime folder selection failed.',error});
         request.state = {kind:'failed',path,create:false,error:error instanceof Error ? error.message : String(error)};
       }
       if (cwd !== undefined) {
@@ -236,9 +238,9 @@ export class FolderSelection {
       this.assertActive(request,generation);
     }
     let cwd: string | undefined;
-    try { cwd = this.resolveFolder(path,create); }
+    try { cwd = await this.resolveFolder(path,create); }
     catch (error) {
-      console.error('Runtime folder selection failed.',error);
+      logEvent('error', 'runtime-folder-selection-failed', {botId:this.dependencies.botId(),chatId:request.source.chat?.id,message:'Runtime folder selection failed.',error});
       request.state = {kind:'failed',path,create,error:error instanceof Error ? error.message : String(error)};
       await this.show(request,generation);
       return;
@@ -258,24 +260,24 @@ export class FolderSelection {
         refreshTermination(this.dependencies.config) || JSON.stringify(this.folderSettings(request.source.chat!.id)) !== request.fingerprint)
       throw new Error('This folder request is stale. Send the command again.');
   }
-  private resolveFolder(path: string, create: boolean): string | undefined {
-    if (create) mkdirSync(path,{recursive:true});
+  private async resolveFolder(path: string, create: boolean): Promise<string | undefined> {
+    if (create) await mkdir(path,{recursive:true});
     else {
-      try { statSync(path); } catch (error) {
+      try { await stat(path); } catch (error) {
         if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
         let ancestor = dirname(path);
         while (true) {
-          try { statSync(ancestor); break; } catch (ancestorError) {
+          try { await stat(ancestor); break; } catch (ancestorError) {
             if ((ancestorError as NodeJS.ErrnoException).code !== 'ENOENT' || dirname(ancestor) === ancestor) throw ancestorError;
             ancestor = dirname(ancestor);
           }
         }
-        accessSync(ancestor,constants.W_OK | constants.X_OK);
+        await access(ancestor,constants.W_OK | constants.X_OK);
         return undefined;
       }
     }
-    opendirSync(path).closeSync();
-    accessSync(path,constants.R_OK | constants.X_OK);
-    return realpathSync(path);
+    await (await opendir(path)).close();
+    await access(path,constants.R_OK | constants.X_OK);
+    return realpath(path);
   }
 }

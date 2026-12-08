@@ -1,12 +1,15 @@
 import assert from 'node:assert/strict';
+import { z } from 'zod';
 import { readConfig } from '../../../src/config.js';
 import { type CollaborationTest } from '../helpers/collaboration-fixture.js';
-import { clickPanel, createManagedTopic, openPanel, replyText, waitForEditor, waitForPanel, waitForReactionAttempt } from '../helpers/telegram-actions.js';
+import { clickPanel, createManagedTopic, openPanel, replyText, waitForEditor, waitForMessageDeleted, waitForPanel, waitForReactionAttempt } from '../helpers/telegram-actions.js';
 import { completeWriteTask } from '../helpers/model-tasks.js';
 import { it } from 'node:test';
 import type { WorkflowTasks, WorkflowControls } from './workflow-tasks.js';
 
 export function registerQuestions(getApp: () => CollaborationTest, tasks: Pick<WorkflowTasks, 'question' | 'customAnswer' | 'askHandoff' | 'chatHandoff'>, controls: WorkflowControls): void {
+  // Permanent: Live question routing must preserve native select/editor responses and cancel
+  // stale questions on command handoff; parser-only cases cannot catch leaked UI answers.
   it('questions', async t => {
     const app = getApp();
     const { interrupted, cancelledQuestion, questionControls } = controls;
@@ -42,7 +45,10 @@ export function registerQuestions(getApp: () => CollaborationTest, tasks: Pick<W
         assert.ok(editor?.t === 'ui-request' && editor.request.kind === 'editor');
         await replyText(app, editorMessageId, session.threadId, '/unknown Never treat this command as an answer');
         const answer = 'Custom destination\n  Preserve <literal> **content** and whitespace';
-        await replyText(app, editorMessageId, session.threadId, answer);
+        const submitted = await replyText(app, editorMessageId, session.threadId, answer);
+        await waitForMessageDeleted(app, editorMessageId);
+        const deletedAnswer = z.object({method:z.literal('deleteMessage'),payload:z.object({message_id:z.literal(submitted.id)})});
+        assert.ok(!app.apiCalls.slice(editorStart).some(call => deletedAnswer.safeParse(call).success));
         await completeWriteTask(app, task, instruction, session.threadId);
         assert.ok(app.guestFrames.some(frame => frame.t === 'ui-response' && frame.reqId === editor.request.reqId && frame.value === answer));
       }
@@ -78,7 +84,7 @@ export function registerQuestions(getApp: () => CollaborationTest, tasks: Pick<W
       } else {
         const editorStart = app.apiCalls.length;
         await clickPanel(app, panel, 2);
-        const editorMessage = await waitForEditor(app, editorStart, session.threadId);
+        await waitForEditor(app, editorStart, session.threadId);
         const editor = app.hostFrames.findLast(frame => frame.t === 'ui-request');
         assert.ok(editor?.t === 'ui-request' && editor.request.kind === 'editor');
         const cancellation = await waitForPanel(app, 'question', 'ask:', editorStart, session.threadId);
@@ -93,7 +99,7 @@ export function registerQuestions(getApp: () => CollaborationTest, tasks: Pick<W
         await app.waitForCondition(() => app.hostFrames.slice(frameStart).some(frame => frame.t === 'event' && frame.event.type === 'agent_end'));
         assert.ok(app.guestFrames.some(frame => frame.t === 'ui-response' && frame.reqId === parentRequest.request.reqId && frame.value === undefined));
         const lateAnswer = 'Do not submit this cancelled editor reply';
-        await replyText(app, editorMessage, session.threadId, lateAnswer);
+        await replyText(app, cancellation.messageId, session.threadId, lateAnswer);
         assert.ok(!app.guestFrames.some(frame => frame.t === 'prompt' && frame.text === lateAnswer));
       }
     }

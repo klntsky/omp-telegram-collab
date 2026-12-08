@@ -1,18 +1,20 @@
-import type { Bot, Context } from 'grammy';
+import { GrammyError, type Bot, type Context } from 'grammy';
 import type { AppConfig } from '../../shared/contracts.js';
 import type { Store } from '../store.js';
 import type { SkillCatalogEntry } from '../skill-picker.js';
 import { skillCommandAliases } from '../skill-commands.js';
 import type { AbortSignal as TelegramAbortSignal } from 'abort-controller';
 import { groupCommands, cliCommand } from './commands.js';
+import { logEvent } from '../logging.js';
 
 interface CommandMenuDependencies {
  bot: Bot<Context>; config: AppConfig; store: Store; signal: TelegramAbortSignal;
- botId(): number; stopped(): boolean; presetDescription(instanceId: number): string;
+ botId(): number; stopped(): boolean;
 }
 
 export class BotCommandMenus {
  private readonly commandMenus = new Map<number, string>();
+ private readonly commandMenuChats = new Set<number>();
  private globalCommandMenu?: string;
  readonly skillAliases = new Map<number, Map<string, SkillCatalogEntry>>();
  private menuTail: Promise<void> = Promise.resolve();
@@ -41,7 +43,7 @@ syncCommandMenus(): Promise<void> {
       const skills = this.deps.store.getSkillCatalog(instanceId) ?? [];
       if (this.deps.stopped()) return;
       const aliases = new Map([...skillCommandAliases(skills)].slice(0, 100 - baseCommands.length));
-      const instanceCommands = baseCommands.map(command => command.command === 'modelpreset' ? {...command, description:this.deps.presetDescription(instanceId)} : command);
+      const instanceCommands = baseCommands;
       const commands = [...instanceCommands, ...[...aliases].map(([command, skill]) => ({
         command, description: `Select /skill:${skill.name}`.slice(0, 256),
       }))];
@@ -53,19 +55,36 @@ syncCommandMenus(): Promise<void> {
           this.skillAliases.set(chat.chatId, aliases);
           continue;
         }
-        await this.deps.bot.api.setMyCommands(commands, {scope:{type:'chat',chat_id:chat.chatId}}, this.deps.signal);
-        await this.deps.bot.api.setMyCommands([...instanceCommands,cliCommand,...commands.slice(instanceCommands.length)].slice(0,100), {scope:{type:'chat_administrators',chat_id:chat.chatId}}, this.deps.signal);
-        if (this.deps.stopped() || !this.deps.config.instances.find(current => current.id === instanceId)?.chats.some(assigned => assigned.botId === this.deps.botId() && assigned.chatId === chat.chatId)) continue;
-        this.commandMenus.set(chat.chatId, fingerprint);
-        this.skillAliases.set(chat.chatId, aliases);
+        let operation = 'setMyCommands:chat';
+        this.commandMenuChats.add(chat.chatId);
+        this.commandMenus.delete(chat.chatId);
+        try {
+          await this.deps.bot.api.setMyCommands(commands, {scope:{type:'chat',chat_id:chat.chatId}}, this.deps.signal);
+          operation = 'setMyCommands:chat_administrators';
+          await this.deps.bot.api.setMyCommands([...instanceCommands,cliCommand,...commands.slice(instanceCommands.length)].slice(0,100), {scope:{type:'chat_administrators',chat_id:chat.chatId}}, this.deps.signal);
+          if (this.deps.stopped() || !this.deps.config.instances.find(current => current.id === instanceId)?.chats.some(assigned => assigned.botId === this.deps.botId() && assigned.chatId === chat.chatId)) continue;
+          this.commandMenus.set(chat.chatId, fingerprint);
+          this.skillAliases.set(chat.chatId, aliases);
+        } catch (error) {
+          logEvent('error', 'telegram-command-menu-publish-failed', {botId:this.deps.botId(),chatId:chat.chatId,instanceId,operation,error});
+          if (error instanceof GrammyError && (error.error_code === 401 || error.error_code === 409)) throw error;
+        }
       }
     }
-    for (const chatId of this.commandMenus.keys()) {
+    for (const chatId of this.commandMenuChats) {
       if (current.has(chatId)) continue;
-      await this.deps.bot.api.deleteMyCommands({scope:{type:'chat',chat_id:chatId}}, this.deps.signal);
-      await this.deps.bot.api.deleteMyCommands({scope:{type:'chat_administrators',chat_id:chatId}}, this.deps.signal);
+      let operation = 'deleteMyCommands:chat';
       this.commandMenus.delete(chatId);
-      this.skillAliases.delete(chatId);
+      try {
+        await this.deps.bot.api.deleteMyCommands({scope:{type:'chat',chat_id:chatId}}, this.deps.signal);
+        operation = 'deleteMyCommands:chat_administrators';
+        await this.deps.bot.api.deleteMyCommands({scope:{type:'chat_administrators',chat_id:chatId}}, this.deps.signal);
+        this.skillAliases.delete(chatId);
+        this.commandMenuChats.delete(chatId);
+      } catch (error) {
+        logEvent('error', 'telegram-command-menu-delete-failed', {botId:this.deps.botId(),chatId,operation,error});
+        if (error instanceof GrammyError && (error.error_code === 401 || error.error_code === 409)) throw error;
+      }
     }
   }
 }

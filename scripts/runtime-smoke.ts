@@ -7,12 +7,13 @@ import type { AppConfig } from '../shared/contracts.js';
 import { topicDestination } from '../shared/topic-destination.js';
 import { OmpRuntime } from '../src/runtime.js';
 import { SessionCapacityError } from '../src/runtime/types.js';
-import { startLocalRelay } from './local-relay.js';
+import { startLocalRelay } from '../src/local-relay.js';
 import { formatCollabLink, parseCollabLink } from '../src/vendor/link.js';
 import { verifyBusyHostRetirement } from './host-lifecycle-smoke.js';
 import { verifyRuntimeKill } from './runtime-kill-smoke.js';
 import { readConfig, writeConfig } from '../src/config.js';
 import { Store } from '../src/store.js';
+import { logEvent } from '../src/logging.js';
 
 const dir = await mkdtemp(join(tmpdir(), 'omp-telegram-smoke-'));
 const relay = await startLocalRelay();
@@ -26,7 +27,7 @@ const config: AppConfig = {
   omp: {
     executable: process.env.OMP_EXECUTABLE ?? 'omp',
     args: ['--no-extensions', '--no-skills', '--no-rules', '--no-context-files', '--no-title'],
-    maxSessions: 1, startupTimeoutMs: 60_000, relayUrl: relay.url,
+    maxSessions: 1, startupTimeoutMs: 60_000,
   },
 };
 writeConfig(config);
@@ -34,7 +35,9 @@ const filename = join(dir, 'telegram.sqlite');
 const initialStore = new Store(filename);
 const session = initialStore.createSession(
   { botId: 123, chatId: -100123, threadId: 7, instanceId: 1, cwd: selectedFolder },
-  'Local smoke', { kind: 'managed' }, {text:'Preserved pending instruction'},
+  'Local smoke', { kind: 'managed' }, {
+    prompt: {messageId: 1, userId: 42, authorityUserId: 42, content: {text:'Preserved pending instruction'}},
+  },
 );
 initialStore.enrollGroup(session.botId, session.chatId);
 initialStore.close();
@@ -70,7 +73,7 @@ try {
   forgedToken[0] = forgedToken[0]! ^ 1;
   const forgedBinding = {
     ...first,
-    url: formatCollabLink(relay.url, controlLink.roomId, controlLink.key, forgedToken),
+    url: formatCollabLink(new URL(controlLink.wsUrl).origin, controlLink.roomId, controlLink.key, forgedToken),
   };
   await assert.rejects(async () => {
     const unauthorized = await runtime.connectCollab(forgedBinding, 'Forged capability verifier', {
@@ -101,7 +104,7 @@ try {
     clearTimeout(titleTimer);
   }
   guest.close();
-  console.log('PASS actual OMP denies a forged write capability despite a valid encryption key; the genuine capability still receives the snapshot and live title updates.');
+  logEvent('info', 'collab-capability-verified', { forgedCapabilityRejected: true, snapshotReceived: true, liveTitleReceived: true });
   const attached = await runtime.attach(first.instanceId, selectedFolder);
   assert.equal(attached.sessionId, first.sessionId);
   runtime.markPrompt(session.id);
@@ -162,20 +165,20 @@ try {
     await runtime.validateSessionPaths(reopenedStore.listSessions());
     const preserved = reopenedStore.getTopic({botId: session.botId, destination: topicDestination(session.chatId, session.threadId)})!;
     assert.deepEqual(preserved, session);
-    assert.equal(reopenedStore.hasPendingInitialTask(session.id), true);
+    assert.equal(reopenedStore.promptQueue.has(session.id), true);
     assert.equal(reopenedStore.isEnrolled(session.botId, session.chatId), true);
     const recovered = await runtime.ensure(preserved);
     assert.equal(recovered.sessionId, resumed.sessionId);
     assert.equal(recovered.instanceId, resumed.instanceId, 'a current store/config reopen must recover the protected live host');
     await assertProcessCwd(preserved.id, selectedFolder);
-    assert.equal(reopenedStore.hasPendingInitialTask(session.id), true, 'recovery must not submit or claim the pending instruction');
+    assert.equal(reopenedStore.promptQueue.has(session.id), true, 'recovery must not submit or claim the pending instruction');
     assert.deepEqual(await readFile(historyPath), historyBeforeReopen);
     runtime.observeFrame(session.id, { t: 'event', event: { type: 'agent_end' } });
   } finally {
     await runtime.close();
     reopenedStore.close();
   }
-  console.log('PASS current database/config reopen preserves actual OMP history bytes, topic identity, pending task, and live host binding.');
+  logEvent('info', 'runtime-reopen-verified', { checks: ['history-bytes', 'topic-identity', 'pending-task', 'host-binding'] });
   const worktreeRepository = join(dir, 'worktree-repository');
   await mkdir(worktreeRepository);
   execFileSync('git', ['init', '--quiet', worktreeRepository]);
@@ -217,14 +220,13 @@ try {
     assert.equal(resumed.sessionId, binding.sessionId);
     await runtime.kill(worktreeSession);
     execFileSync('git', ['-C', worktreeRepository, 'worktree', 'remove', '--force', worktreePath]);
-    console.log('PASS native /worktree carries dirty tracked/untracked bytes, retains session identity, and resumes relocated history after runtime restart.');
+    logEvent('info', 'native-worktree-resume-verified', { checks: ['dirty-tracked-files', 'untracked-files', 'session-identity', 'relocated-history'] });
   } finally {
     await runtime.close();
   }
   await verifyBusyHostRetirement(await mkdtemp(join(dir,'guard-')),config.omp.executable,relay.url);
   await verifyRuntimeKill(await mkdtemp(join(dir,'kill-')),config.omp.executable,relay.url);
-  console.log('PASS actual OMP PTY startup, encrypted guest welcome, multiple instance paths, wrong-path attachment denial, capacity rejection, exact-history restart, and session mismatch denial.');
-  console.log('No model prompt or live Telegram API request was sent.');
+  logEvent('info', 'runtime-smoke-completed', { modelRequests: 0, telegramRequests: 0, checks: ['pty-startup', 'encrypted-welcome', 'instance-paths', 'attachment-authorization', 'capacity', 'history-restart', 'session-identity'] });
 } finally {
   await runtime.close();
   await relay.close();

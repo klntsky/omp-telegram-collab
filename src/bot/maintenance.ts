@@ -1,3 +1,4 @@
+import { logEvent } from '../logging.js';
 import type { Bot, Context } from 'grammy';
 import { AbortController as TelegramAbortController } from 'abort-controller';
 import type { AppConfig, TopicSession } from '../../shared/contracts.js';
@@ -11,7 +12,7 @@ interface MaintenanceDependencies {
  bot: Bot<Context>; config: AppConfig; store: Store; runtime: Omp;
  botId(): number; stopped(): boolean; restoreSessions(): void;
  sessionAssigned(session: TopicSession): boolean;
- sendInitial(session: TopicSession): Promise<void>;
+ drainPrompts(session: TopicSession): Promise<void>;
  refreshTopicStatus(session: TopicSession): Promise<void>;
  recoverExistingMirror(session: TopicSession): Promise<void>;
  dropListener(id: string): void; refreshPresetCatalogs(): Promise<void>;
@@ -49,21 +50,19 @@ startBackground(): void {
               for (let next = sessions.shift(); next; next = sessions.shift()) {
                 const session = next;
                 signal.throwIfAborted();
-                if (this.deps.sessionAssigned(session)) {
-                  if (this.deps.store.hasPendingInitialTask(session.id)) {
-                    void this.runBackground(`initial-recovery:${session.id}`, () =>
-                      this.deps.sendInitial(session),
-                    );
-                  }
-                  await Promise.all([
-                    this.runBackground(`topic-status:${session.id}`, () =>
-                      this.deps.refreshTopicStatus(session),
-                    ),
-                    this.runBackground(`mirror-recovery:${session.id}`, () =>
-                      this.deps.recoverExistingMirror(session),
-                    ),
-                  ]);
-                } else this.deps.dropListener(session.id);
+                await this.runBackground(`session-maintenance:${session.id}`, async () => {
+                  if (this.deps.sessionAssigned(session)) {
+                    await Promise.all([
+                      this.runBackground(`prompt-queue:${session.id}`, () => this.deps.drainPrompts(session)),
+                      this.runBackground(`topic-status:${session.id}`, () =>
+                        this.deps.refreshTopicStatus(session),
+                      ),
+                      this.runBackground(`mirror-recovery:${session.id}`, () =>
+                        this.deps.recoverExistingMirror(session),
+                      ),
+                    ]);
+                  } else this.deps.dropListener(session.id);
+                });
               }
             }),
           );
@@ -73,11 +72,13 @@ startBackground(): void {
       });
     }, 30000);
     this.statusTimer.unref();
-    void this.refreshSkillCatalogs();
-    void this.deps.refreshPresetCatalogs();
+    void this.runBackground('catalog-refresh', async () => {
+      await Promise.all([this.refreshSkillCatalogs(), this.deps.refreshPresetCatalogs()]);
+    });
     this.menuTimer ??= setInterval(() => {
-      void this.refreshSkillCatalogs();
-      void this.deps.refreshPresetCatalogs();
+      void this.runBackground('catalog-refresh', async () => {
+        await Promise.all([this.refreshSkillCatalogs(), this.deps.refreshPresetCatalogs()]);
+      });
     }, 60000);
     this.menuTimer.unref();
   }
@@ -85,8 +86,9 @@ startBackground(): void {
 runBackground(phase: string, operation: (signal: AbortSignal) => Promise<void>, signal = this.background.signal): Promise<void> {
     if (signal.aborted || this.deps.stopped()) return Promise.resolve();
     const startedAt = performance.now();
-    const task = operation(signal).catch(error => {
+    const task = Promise.resolve().then(() => operation(signal)).catch(error => {
       if (error !== signal.reason) {
+        logEvent('error', 'bot-background-failed', {botId:this.deps.botId(),operation:phase,error});
         const failure = {operation:phase,at:Date.now(),error};
         if (phase.startsWith('skills:')) {
           const path = Number(phase.slice('skills:'.length));
@@ -94,12 +96,18 @@ runBackground(phase: string, operation: (signal: AbortSignal) => Promise<void>, 
           observation.failure = failure;
           observation.failed = true;
           this.catalogObservations.set(path,observation);
-        } else if (phase.includes(':')) this.deps.sessionObservation(phase.slice(phase.indexOf(':')+1)).failure = failure;
-        console.error(`Bot ${this.deps.botId()} background ${phase} failed.`, error);
+        } else if (phase.includes(':')) {
+          const sessionId = phase.slice(phase.indexOf(':')+1);
+          try {
+            this.deps.sessionObservation(sessionId).failure = failure;
+          } catch (reportError) {
+            logEvent('error', 'background-failure-record-failed', {botId:this.deps.botId(),phase,sessionId,originalError:error,error:reportError});
+          }
+        }
       }
     }).finally(() => {
       this.backgroundTasks.delete(task);
-      console.log(JSON.stringify({event:'bot-background',botId:this.deps.botId(),phase,durationMs:Math.round(performance.now()-startedAt),cancelled:signal.aborted}));
+      logEvent('info', 'bot-background', {botId:this.deps.botId(),phase,durationMs:Math.round(performance.now()-startedAt),cancelled:signal.aborted});
     });
     this.backgroundTasks.add(task);
     return task;
@@ -125,7 +133,7 @@ private async notifyProviderSetupFailure(instanceId: number, defaultDir: string,
         notified.add(chatId);
       } catch (error) {
         if (error !== signal.reason)
-          console.error(`Bot ${botId} chat ${chatId} background skills:${instanceId}:provider-setup-notice failed.`, error);
+          logEvent('error', 'provider-setup-notice-failed', {botId,chatId,instanceId,error});
       } finally {
         signal.removeEventListener('abort', abort);
       }

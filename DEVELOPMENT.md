@@ -47,7 +47,7 @@ Telegram slash-command syntax lives in `src/telegram-commands.grammar`. After ch
 
 `smoke` runs CLI and OMP runtime checks in separate subprocesses. Run a stage with `pnpm smoke:cli` or `pnpm smoke:runtime`, or select both with `pnpm smoke cli runtime`. The CLI stage requires a current build. The runtime stage requires an installed OMP and configured model credentials for its model-executing checks.
 
-The runtime stage uses an actual OMP subprocess and encrypted Collab traffic through a local forwarding relay. It does not verify the production relay or Telegram connectivity.
+The runtime stage uses an actual OMP subprocess and encrypted Collab traffic through the service-managed local relay. Attached-host checks use the same forwarding core in an isolated process environment. This stage does not verify Telegram connectivity.
 
 Run native end-to-end checks without Telegram credentials:
 
@@ -55,7 +55,9 @@ Run native end-to-end checks without Telegram credentials:
 timeout 540s pnpm test:native
 ```
 
-`test:native` uses the installed stock OMP executable, real tools and history files, and a local forwarding relay. Only LLM responses are scripted. Set `OMP_EXECUTABLE` to select the executable. Native test environments keep their process configuration and generated files separate from normal sessions.
+`test:native` uses the installed stock OMP executable, real tools and history files, and the service-managed local relay. Only LLM responses are scripted. Set `OMP_EXECUTABLE` to select the executable. Native test environments keep their process configuration and generated files separate from normal sessions.
+
+Local relay failures retain original diagnostics in the private `local-relay/relay.log` under the configured data directory. Its descriptor pins the loopback endpoint and authenticates service leases; do not edit or delete it to resolve a bind failure. Inspect the reported listener or ownership failure first. The service supervises relay recovery while running, and surviving hosts retain the detached daemon across service restarts.
 
 Run one file or select a test by name (a regular expression), with flags before paths:
 
@@ -111,9 +113,13 @@ Provision one bot for each checkout that should run concurrently. With one saved
 
 Explicit creation serializes the entire BotFather conversation across checkouts. Only BotFather's explicit “too many attempts” reply is retried after its stated delay; transport failures and ambiguous mutations are not replayed. SIGINT/SIGTERM cancels waits and closes the connection without revoking the retained session. A private `0600` recovery journal under `~/.local/state/omp-telegram-test/provisioned-bots` records the chosen username before the final creation request and the returned token before verification or saving; it is removed after successful saving. If creation fails, inspect that journal privately before retrying: the remote bot may already exist. Use `add` to recover a journaled token. Do not commit or print recovery journals.
 
+Credential saves replace the managed dotenv assignment atomically, retaining only its current array rather than appending historical copies. Existing duplicate assignments collapse to the last saved list; unrelated settings and comments remain intact. Retained test credentials are excluded from OMP and Git child environments, so a growing authorization pool cannot exceed the operating system's per-environment-string launch limit.
+
 BotFather creation limits are account-wide and still apply with independent user sessions. A long creation cooldown does not prevent tests from reusing bots already saved in the array. Use Ctrl-C to cancel provisioning; do not rerun an ambiguous creation blindly.
 
 Each Node.js test worker process locks an available seed and approves one fresh QR-token authorization when its first fixture needs a user. Sequential fixtures exclusively borrow that worker's client; parallel workers and separate checkouts use independent keys. Fixture teardown ends its own request scope without disconnecting the worker's client. The worker's final teardown closes the connection and releases its authorization lease. Failed authorization setup is not replayed by later fixtures in the same worker.
+
+Every session-list save retains at most the newest 30 entries. Older entries are removed only from local storage; their Telegram authorizations are not revoked, so active workers keep their connections.
 
 Fresh clients start on the seed's saved test-network datacenter, avoiding an unnecessary cross-datacenter login; server-directed migration remains supported. Saved authorizations already in use are not reused as seeds. Definitively dead sessions are removed before another seed is tried; transient network failures and rate limits retain the credentials and original diagnostic. If no usable seed remains, run interactive login again.
 
@@ -171,7 +177,7 @@ The live suite reuses one authenticated user, forum, application, and OMP enviro
 
 When the test server rejects a message-reaction emoji with `REACTION_INVALID`, the original API diagnostic remains in the trace. A reaction request alone is not evidence of visible delivery; inspect its recorded API result.
 
-Each application run prints a private debug-artifact directory. `events.jsonl` contains ordered, timestamped test stages, provider requests and SSE frames, Telegram API requests/results and real updates, userbot-received messages, Collab frames, and application console diagnostics. Terminal output and conversation histories are copied under `sessions/` during cleanup. Disposable configuration and workspace files are removed; debug artifacts remain outside the checkout.
+Each application run prints a private debug-artifact directory. `events.jsonl` contains ordered, timestamped test stages, provider requests and SSE frames, Telegram API requests/results and real updates, userbot-received messages, Collab frames, structured application logs, and remaining console errors. Terminal output and conversation histories are copied under `sessions/` during cleanup. Disposable configuration and workspace files are removed; debug artifacts remain outside the checkout.
 
 Inspect a retained run without rerunning it:
 
@@ -182,7 +188,7 @@ pnpm e2e:inspect /tmp/EXAMPLE_E2E_LOG_DIRECTORY --event fake-llm --full
 pnpm e2e:inspect /tmp/EXAMPLE_E2E_LOG_DIRECTORY --event telegram --full
 ```
 
-The inspector lists terminal/history paths and preserves complete error diagnostics. `--event` selects an event-name substring; `--full` prints complete payloads. Known test tokens, API hashes, and saved sessions are redacted from the JSONL trace and captured console output. Artifacts still contain prompts, model responses, and tool output; keep the directory private and do not publish it without inspection.
+The inspector lists terminal/history paths and available error diagnostics. `--event` selects an event-name substring; `--full` prints the recorded fields. Trace producers omit authentication headers, credential-bearing protocol fields, and raw transport errors rather than rewriting secret values. Artifacts still contain prompts, model responses, and tool output; keep the directory private and do not publish it without inspection.
 
 To select the shared live workflow, place test-runner flags before the file path:
 
@@ -200,12 +206,14 @@ Active mirror disconnects emit `omp-mirror-disconnected` JSON records to the ser
 
 Failure diagnostics preserve the original operation error, including multiline OMP discovery messages. Telegram operation failures include a UTC timestamp, process ID, bot ID, update ID, chat ID, message ID, and topic ID when available. Classified messages also include their input kind and command action, without copying command arguments, message text, or callback data into the correlation fields. The original error object retains its stack, nested causes, and available subprocess exit codes, signals, and killed status. Failures to deliver the error reply are logged with the same request context. Error objects can contain sensitive diagnostics, so treat service logs as private. Inspect those original diagnostics rather than treating a generic startup or Telegram failure summary as the cause.
 
+Runtime warning records and background completion records are JSON lines on standard error, with `event`, `level`, `at`, and operation-specific context. Logged errors retain safe original messages, stacks, nested causes, and selected failure codes. Subprocess command lines and output are excluded, including messages and stacks that embed command arguments. CLI output and subprocess protocol data remain on standard output.
+
 Best-effort Telegram notices, reactions, question-control cleanup, polling retries, and initial-task retries log their original failures. Topic metadata and host-status lookup failures also reach the service logs rather than only in-memory status. Collab transport and callback failures, lifecycle listener and socket errors, idle retirement, Mini App operations, and service control requests retain local diagnostics. Collab disconnect records include the close code and any supplied close explanation. CLI reload preserves the service's multiline error, exit code, and signal. Configuration filesystem failures retain the original primary cause; additional cleanup failures appear in `cleanupErrors` and the error message, without preventing remaining cleanup attempts. Expected HTTP authorization cancellation is recognized by its original abort reason and is not logged as a request failure. Expected cancellation, missing-file checks, validation of untrusted input, and promise-chain catches with another error owner remain quiet. Raw relay control frames are not logged.
 
-The Mini App logs WebSocket construction and send exceptions in the browser console without changing reconnect behavior. Original error objects are retained when safe. Diagnostics containing the socket URL or ticket retain their other details with those secrets replaced by `[redacted]`.
+The Mini App records WebSocket construction and send failures by operation and exception type without changing reconnect behavior. Socket URLs, tickets, exception messages, and stacks are excluded from those records.
 
 During new managed-host startup, an `omp collab link` failure with `no active Collab host matches` returns to host discovery until the existing `startupTimeoutMs` deadline. The runtime preserves the last original subprocess error if the deadline expires. If the final discovery probe is killed at that deadline, its error is retained as the original rejection's `cause`, rather than replacing the rejection's exit code and diagnostics. This recovery does not apply to attached hosts, existing managed hosts, or identity-validation failures.
 
-Telegram transport uses [grammY](https://grammy.dev/). API rejections expose `GrammyError.error_code`, `description`, and `parameters`; network failures expose the original failure through `HttpError.error`. Preserve the native error object in server-side diagnostics. Telegram replies retain grammY's safe `HttpError.message`, not the private transport message, which can contain a token-bearing URL. The Node client requires `abort-controller` signals at its API boundary; application background work uses native cancellation.
+Telegram transport uses [grammY](https://grammy.dev/). API rejections expose `GrammyError.error_code`, `description`, and `parameters`; network failures expose the original failure through `HttpError.error`. Propagate the native error object, but log the safe outer `HttpError.message` and selected transport codes rather than its URL-bearing transport error. Telegram replies also use the safe outer message. API request payloads are not logged. The Node client requires `abort-controller` signals at its API boundary; application background work uses native cancellation.
 
 Managed hosts capture raw PTY output in `dataDir/sessions/SESSION_ID/terminal.log`, rotating to `terminal.log.1` at 1 MiB per file (at most 2 MiB per session). Files are mode 0600 and remain until the session data is removed; restarts append a launch marker. Output includes terminal escape sequences and redraws and may contain prompts, responses, tool output, paths, or secrets. Treat both files as sensitive; do not publish them or render untrusted terminal output directly. Startup failures identify the private log path without forwarding raw output to Telegram or PM2. Already-running supervisors begin logging only when their managed host is next launched.

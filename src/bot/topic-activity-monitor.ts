@@ -1,3 +1,4 @@
+import { logEvent } from '../logging.js';
 import type { TopicSession } from '../../shared/contracts.js';
 import { withCancellation } from '../cancellation.js';
 import type { TopicActivity } from './types.js';
@@ -51,7 +52,7 @@ export class TopicActivityMonitor {
           this.owners.metadataOwners.get(session.id)?.metadata === metadata &&
           this.deps.sessionAssigned(session) &&
           this.deps.options.store.getSessionGeneration(session.id) === metadata.generation) {
-        console.warn(`Could not synchronize topic icon (${session.id}).`, error);
+        logEvent('warn', 'could-not-synchronize-topic-icon', {botId: session.botId, sessionId: session.id, chatId: session.chatId, threadId: session.threadId, message: `Could not synchronize topic icon (${session.id}).`, error});
         this.deps.sessionObservation(session.id).failure = {
           operation: 'Topic icon synchronization',
           at: Date.now(),
@@ -101,14 +102,14 @@ export class TopicActivityMonitor {
         session,
         state.isStreaming ||
           state.queuedMessageCount > 0 ||
-          this.deps.options.store.hasPendingInitialTask(session.id)
+          this.deps.options.store.promptQueue.has(session.id)
           ? 'running'
           : 'finished',
       );
     })()
       .catch((error) => {
         if (active()) {
-          console.warn(`Could not look up host activity (${session.id}).`, error);
+          logEvent('warn', 'could-not-look-up-host-activity', {botId: session.botId, sessionId: session.id, chatId: session.chatId, threadId: session.threadId, message: `Could not look up host activity (${session.id}).`, error});
           void this.setTopicStatus(session, 'unknown');
           this.deps.sessionObservation(session.id).failure = {
             operation: 'Host status lookup',
@@ -186,7 +187,7 @@ export class TopicActivityMonitor {
     if (!state || state.generation !== generation) {
       state = { generation, settled: false };
       this.owners.closedSessions.set(session.id, state);
-      this.deps.options.store.cancelInitialTask(session.id);
+      this.deps.options.store.promptQueue.cancel(session.id);
       this.owners.invalidateActivity(session.id);
       this.activity.dropListener(session.id);
       this.activity.clearSessionRequests(session.id);
