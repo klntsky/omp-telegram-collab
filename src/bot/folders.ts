@@ -2,12 +2,12 @@ import { logEvent } from '../logging.js';
 import { randomBytes } from 'node:crypto';
 import { constants } from 'node:fs';
 import { access, mkdir, opendir, realpath, stat } from 'node:fs/promises';
-import { dirname, isAbsolute, normalize, resolve } from 'node:path';
+import { dirname, isAbsolute, resolve } from 'node:path';
 import { Context, type Bot } from 'grammy';
 import type { DatabaseSync } from 'node:sqlite';
 import { FolderRequests, type FolderRequest, type FolderContinuation } from './folder-requests.js';
 import type { AppConfig } from '../../shared/contracts.js';
-import { findInstance, readConfig, refreshTermination, writeConfig } from '../config.js';
+import { findInstance, mutateFolderOptions, readConfig, refreshTermination } from '../config.js';
 import { sameTopicDestination } from '../../shared/topic-destination.js';
 import { contextDestination, replyTo } from '../telegram-destination.js';
 
@@ -108,18 +108,12 @@ export class FolderSelection {
       return true;
     }
     await this.execute(request,generation,async () => {
-      const option = normalize(input).replace(/\/+$/, '') || '.';
       const config = readConfig(this.dependencies.config.configPath);
-      const chat = findInstance(config,this.dependencies.botId(),ctx.chat!.id)!.instance.chats
-        .find(chat => chat.botId === this.dependencies.botId() && chat.chatId === ctx.chat!.id)!;
-      chat.folder_options = [...new Set([...request.options,option])];
-      writeConfig(config);
-      findInstance(this.dependencies.config,this.dependencies.botId(),ctx.chat!.id)!.instance.chats
-        .find(chat => chat.botId === this.dependencies.botId() && chat.chatId === ctx.chat!.id)!.folder_options = chat.folder_options;
+      mutateFolderOptions(config,this.dependencies.config,this.dependencies.botId(),ctx.chat!.id,{kind:'append',paths:[input]});
       const settings = this.folderSettings(ctx.chat!.id);
       request.options = settings.options;
       request.fingerprint = JSON.stringify(settings);
-      await this.useFolder(request,resolve(request.defaultDir,option),false,generation);
+      await this.useFolder(request,resolve(request.defaultDir,input),false,generation);
     });
     return true;
   }

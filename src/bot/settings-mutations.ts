@@ -4,8 +4,8 @@ import type { BotOptions } from '../bot.js';
 import type { SettingsPanel, SettingsKey } from './types.js';
 import type { TypingMode } from '../../shared/contracts.js';
 import type { SettingsAction, SettingsPage } from './types.js';
-import { isAbsolute, normalize } from 'node:path';
-import { findInstance, writeConfig } from '../config.js';
+import { isAbsolute } from 'node:path';
+import { findInstance, mutateFolderOptions, writeConfig } from '../config.js';
 import { typingLabels } from './settings-rendering.js';
 import { SettingsPanelStore } from './settings-panel-store.js';
 
@@ -26,12 +26,8 @@ export class SettingsMutations {
       const paths = [...new Set(input.split('\n').map(path => path.trim()).filter(Boolean))];
       if (!paths.length || paths.some(path => isAbsolute(path) || path.includes('\0'))) throw new Error('Reply with relative folder paths, one per line.');
       const config = await this.deps.panels.access(ctx,panel,true);
-      const chat = findInstance(config,this.deps.id(),panel.chatId)!.instance.chats.find(chat => chat.botId === this.deps.id() && chat.chatId === panel.chatId)!;
-      const before = (chat.folder_options ?? []).join('\n') || '(none)';
-      chat.folder_options = [...new Set([...(panel.folderInput === 'append' ? chat.folder_options ?? [] : []),...paths].map(path => normalize(path).replace(/\/+$/, '')))];
-      panel.changes.set('folders',{label:'Runtime folders',before:panel.changes.get('folders')?.before ?? before,after:chat.folder_options.join('\n')});
-      writeConfig(config);
-      Object.assign(findInstance(this.deps.config,this.deps.id(),panel.chatId)!.instance.chats.find(chat => chat.botId === this.deps.id() && chat.chatId === panel.chatId)!,chat);
+      const { before, after } = mutateFolderOptions(config,this.deps.config,this.deps.id(),panel.chatId,{kind:panel.folderInput,paths});
+      panel.changes.set('folders',{label:'Runtime folders',before:panel.changes.get('folders')?.before ?? (before.join('\n') || '(none)'),after:after.join('\n')});
       this.deps.panels.save(panel);
       await this.deps.render(panel,config,'folders');
       return;

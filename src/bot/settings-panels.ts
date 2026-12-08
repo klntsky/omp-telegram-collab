@@ -3,7 +3,7 @@ import type { Bot, Context } from 'grammy';
 import type { AppConfig } from '../../shared/contracts.js';
 import type { BotOptions } from '../bot.js';
 import type { SettingsPanel, SettingsPage } from './types.js';
-import { findInstance, writeConfig } from '../config.js';
+import { mutateFolderOptions } from '../config.js';
 import { sameTopicDestination } from '../../shared/topic-destination.js';
 import { contextDestination, replyTo } from '../telegram-destination.js';
 import { SettingsPanelStore } from './settings-panel-store.js';
@@ -124,12 +124,9 @@ export class SettingsPanels {
         this.deps.panels.save(panel);
         return;
       }
-      const chat = findInstance(config,this.deps.id(),panel.chatId)!.instance.chats.find(chat => chat.botId === this.deps.id() && chat.chatId === panel.chatId)!;
-      const before = (chat.folder_options ?? []).join('\n') || '(none)';
-      chat.folder_options = action.clear ? [] : (chat.folder_options ?? []).filter((_,index) => index !== action.remove);
-      panel.changes.set('folders',{label:'Runtime folders',before:panel.changes.get('folders')?.before ?? before,after:chat.folder_options.join('\n') || '(none)'});
-      writeConfig(config);
-      Object.assign(findInstance(this.deps.config,this.deps.id(),panel.chatId)!.instance.chats.find(chat => chat.botId === this.deps.id() && chat.chatId === panel.chatId)!,chat);
+      const { before, after } = mutateFolderOptions(config,this.deps.config,this.deps.id(),panel.chatId,
+        action.clear ? {kind:'clear'} : {kind:'remove',index:action.remove});
+      panel.changes.set('folders',{label:'Runtime folders',before:panel.changes.get('folders')?.before ?? (before.join('\n') || '(none)'),after:after.join('\n') || '(none)'});
       this.deps.panels.save(panel);
       await ctx.answerCallbackQuery();
       await this.render(panel,config,'folders');

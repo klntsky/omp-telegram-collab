@@ -302,3 +302,18 @@ export function findInstance(config: AppConfig, botId: number, chatId: number): 
   }
   return undefined;
 }
+
+export function mutateFolderOptions(
+  config: AppConfig, liveConfig: AppConfig, botId: number, chatId: number,
+  action: { kind: 'append' | 'replace'; paths: string[] } | { kind: 'remove'; index: number | undefined } | { kind: 'clear' },
+): { before: string[]; after: string[] } {
+  const chat = findInstance(config, botId, chatId)!.instance.chats.find(chat => chat.botId === botId && chat.chatId === chatId)!;
+  const before = chat.folder_options ?? [];
+  const after = action.kind === 'clear' ? [] : action.kind === 'remove'
+    ? before.filter((_, index) => index !== action.index)
+    : [...new Set([...(action.kind === 'append' ? before : []), ...action.paths].map(path => normalize(path).replace(/\/+$/, '') || '.'))];
+  chat.folder_options = after;
+  writeConfig(config);
+  findInstance(liveConfig, botId, chatId)!.instance.chats.find(chat => chat.botId === botId && chat.chatId === chatId)!.folder_options = after;
+  return { before, after };
+}
