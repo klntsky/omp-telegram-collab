@@ -241,11 +241,6 @@ export class PromptAdmission {
     } else await this.deps.newSession(proposal.source,proposal.content,undefined,undefined,proposal.skills ? {key:proposal.skills.key,names:proposal.skills.names} : undefined,proposal.worktree,ctx,[],undefined,undefined,proposal.skills);
     await ctx.editMessageText('Prompt approved.',{reply_markup:{inline_keyboard:[]}});
   }
-  consumePendingSkills(key: PendingSkillKey, names: readonly string[]): void {
-    const remaining = this.deps.options.store.getPendingSkills(key).filter(name => !names.includes(name));
-    this.deps.options.store.clearPendingSkills(key);
-    for (const name of remaining) this.deps.options.store.addPendingSkill(key,name);
-  }
   async submitSessionPrompt(ctx: Context, session: TopicSession, content: PendingPromptContent, selected?: {key:PendingSkillKey;names:string[];topicSkills:string[]}, authority = ctx, preparation?: QueuedPreparation): Promise<boolean> {
     const epoch = this.admissionEpoch;
     const generation = this.deps.options.store.getSessionGeneration(session.id);
@@ -265,7 +260,7 @@ export class PromptAdmission {
         if (original.message && original.message.message_id !== messageId)
           this.deps.options.store.recordPromptMessageAlias(session.id, messageId, original.message.message_id);
       if (selected) {
-        this.consumePendingSkills(selected.key,selected.names);
+        this.deps.options.store.consumePendingSkills(selected.key,selected.names);
         if (selected.topicSkills.length) this.deps.options.store.clearNewTopicSkills(session.id);
       }
     });

@@ -105,12 +105,9 @@ export class TopicCreation {
         : { kind: 'managed' },
       {
         preparation: 'topic',
-        onAdmitted: !worktree && task !== undefined && accepted ? () => {
-          const store = this.dependencies.options.store;
-          const remaining = store.getPendingSkills(accepted.key).filter(name => !accepted.names.includes(name));
-          store.clearPendingSkills(accepted.key);
-          for (const name of remaining) store.addPendingSkill(accepted.key,name);
-        } : undefined,
+        onAdmitted: !worktree && task !== undefined && accepted
+          ? () => this.dependencies.options.store.consumePendingSkills(accepted.key,accepted.names)
+          : undefined,
         prompt: !worktree && (task !== undefined || automaticWorktree || extensions.length)
           ? {
               messageId: ctx.message!.message_id,
