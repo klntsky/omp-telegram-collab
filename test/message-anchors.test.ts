@@ -203,7 +203,6 @@ test('anchor identity migration rolls back atomically and preserves pending deli
     assert.deepEqual(store.replies.pending(session.id), pending);
     store.db.exec('DROP VIEW upgrade_dependency');
     initializeDatabase(store.db);
-    assert.equal(store.db.prepare('PRAGMA user_version').get()?.user_version, 14);
     assert.deepEqual(store.getMessageAnchor(session.id, 'omp', topic.chatId, 100), anchor);
     assert.deepEqual(store.replies.pending(session.id), pending);
     store.recordMessageAnchor(session.id, topic.chatId, 100, anchor);

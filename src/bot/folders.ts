@@ -3,24 +3,24 @@ import { randomBytes } from 'node:crypto';
 import { constants } from 'node:fs';
 import { access, mkdir, opendir, realpath, stat } from 'node:fs/promises';
 import { dirname, isAbsolute, resolve } from 'node:path';
-import { Context, type Bot } from 'grammy';
+import type { Context, Bot } from 'grammy';
 import type { DatabaseSync } from 'node:sqlite';
-import { FolderRequests, type FolderRequest, type FolderContinuation } from './folder-requests.js';
+import { FolderRequests, type FolderRequest } from './folder-requests.js';
+import type { SessionStartRequest } from './session-start.js';
 import type { AppConfig } from '../../shared/contracts.js';
 import { findInstance, mutateFolderOptions, readConfig, refreshTermination } from '../config.js';
 import { sameTopicDestination } from '../../shared/topic-destination.js';
-import { contextDestination, replyTo } from '../telegram-destination.js';
+import { contextDestination, replyTo, sendTo } from '../telegram-destination.js';
 
 export interface FolderSelectionDependencies {
   botId(): number;
   config: AppConfig;
   assignedId(chatId: number): number;
   authorize(chatId: number, userId: number): Promise<void>;
-  currentAdmin(ctx: Context): Promise<boolean>;
+  isAdmin(chatId: number, userId: number): Promise<boolean>;
   db: DatabaseSync;
-  albumContexts(ctx: Context): readonly Context[];
   bot: Bot<Context>;
-  resume(payload: FolderContinuation, source: Context, cwd: string, authority: Context): Promise<void>;
+  resume(start: SessionStartRequest, cwd: string, authorityUserId?: number): Promise<void>;
   stopped(): boolean;
 }
 
@@ -32,8 +32,7 @@ export class FolderSelection {
   private expiryTail: Promise<void> = Promise.resolve();
 
   constructor(private readonly dependencies: FolderSelectionDependencies) {
-    this.folderRequests = new FolderRequests(dependencies.db,dependencies.botId,
-      update => new Context(update,dependencies.bot.api,dependencies.bot.botInfo));
+    this.folderRequests = new FolderRequests(dependencies.db,dependencies.botId);
   }
   start(): void {
     const sweep = () => {
@@ -42,14 +41,14 @@ export class FolderSelection {
           if (!this.folderRequests.claim(request)) continue;
           this.folderRequests.finish(request,'expired');
           try {
-            await request.source.api.editMessageText(request.source.chat!.id,request.messageId,
+            await this.dependencies.bot.api.editMessageText(request.start.origin.destination.chatId,request.messageId,
               'This folder request expired. Send the original task again.',{reply_markup:{inline_keyboard:[]}});
           } catch (error) {
-            console.error('Could not retire expired folder controls.',error);
+            logEvent('error','folder-expiry-controls-failed',{botId:this.dependencies.botId(),token:request.token,chatId:request.start.origin.destination.chatId,error});
             this.folderRequests.finish(request,'expired',error);
           }
         }
-      }).catch(error => console.error('Folder expiry failed.',error));
+      }).catch(error => logEvent('error','folder-expiry-failed',{botId:this.dependencies.botId(),error}));
     };
     if (!this.expiryTimer) { sweep(); this.expiryTimer = setInterval(sweep,1000); this.expiryTimer.unref(); }
   }
@@ -65,12 +64,11 @@ export class FolderSelection {
     const chat = assigned.instance.chats.find(chat => chat.botId === this.dependencies.botId() && chat.chatId === chatId)!;
     return {instanceId:assigned.instance.id, defaultDir:assigned.instance.defaultDir, options:chat.folder_options?.length ? chat.folder_options : ['.']};
   }
-  async chooseFolder(source: Context, authority: Context | undefined, continuation: FolderContinuation): Promise<boolean> {
+  async chooseFolder(start: SessionStartRequest, authorityUserId?: number): Promise<string | undefined> {
     const generation = this.generation;
-    const settings = this.folderSettings(source.chat!.id);
-    const request: FolderRequest = {...settings,token:randomBytes(16).toString('base64url'),revision:0,
-      state:{kind:'choose',offset:0},source,authority,messageId:0,expires:Date.now()+300000,
-      fingerprint:JSON.stringify(settings),continuation,albums:this.dependencies.albumContexts(source).map(ctx => ctx.update)};
+    const settings = this.folderSettings(start.origin.destination.chatId);
+    const request: FolderRequest = {settings,token:randomBytes(16).toString('base64url'),revision:0,
+      state:{kind:'choose',offset:0},start,authorityUserId,messageId:0,expires:Date.now()+300000};
     if (settings.options.length === 1) {
       const path = resolve(settings.defaultDir,settings.options[0]!);
       let cwd: string | undefined;
@@ -78,27 +76,26 @@ export class FolderSelection {
         cwd = await this.resolveFolder(path,false);
         request.state = {kind:'create',path};
       } catch (error) {
-        logEvent('error', 'runtime-folder-selection-failed', {botId:this.dependencies.botId(),chatId:source.chat?.id,message:'Runtime folder selection failed.',error});
+        logEvent('error', 'runtime-folder-selection-failed', {botId:this.dependencies.botId(),chatId:start.origin.destination.chatId,message:'Runtime folder selection failed.',error});
         request.state = {kind:'failed',path,create:false,error:error instanceof Error ? error.message : String(error)};
       }
       if (cwd !== undefined) {
         // There is no waiting interaction to recover; downstream admission owns the durable task.
         this.assertActive(request,generation);
-        await this.dependencies.resume(continuation,source,cwd,authority ?? source);
-        return true;
+        return cwd;
       }
     }
     this.folderRequests.insert(request);
     await this.execute(request,generation,() => this.show(request,generation,true));
-    return true;
+    return undefined;
   }
   async folderReply(ctx: Context): Promise<boolean> {
     const generation = this.generation;
     const reply = ctx.message?.reply_to_message;
-    if (!reply || !ctx.chat || !this.folderRequests.owns(ctx,reply.message_id)) return false;
-    const request = this.folderRequests.find(ctx,reply.message_id);
+    if (!reply || !ctx.chat || !this.folderRequests.owns(contextDestination(ctx),reply.message_id)) return false;
+    const request = this.folderRequests.find(contextDestination(ctx),reply.message_id);
     if (!request || !ctx.from || ctx.from.is_bot || ctx.message?.sender_chat || request.state.kind !== 'entry' ||
-        ctx.from.id !== request.authority?.from?.id || !sameTopicDestination(contextDestination(ctx),contextDestination(request.source)) ||
+        ctx.from.id !== request.authorityUserId || !sameTopicDestination(contextDestination(ctx),request.start.origin.destination) ||
         'forward_origin' in reply || 'forward_date' in reply ||
         (ctx.message && ('forward_origin' in ctx.message || 'forward_date' in ctx.message))) return true;
     if (!(await this.authorize(ctx,request))) throw new Error('Administrator access changed before adding a folder.');
@@ -111,9 +108,8 @@ export class FolderSelection {
       const config = readConfig(this.dependencies.config.configPath);
       mutateFolderOptions(config,this.dependencies.config,this.dependencies.botId(),ctx.chat!.id,{kind:'append',paths:[input]});
       const settings = this.folderSettings(ctx.chat!.id);
-      request.options = settings.options;
-      request.fingerprint = JSON.stringify(settings);
-      await this.useFolder(request,resolve(request.defaultDir,input),false,generation);
+      request.settings = settings;
+      await this.useFolder(request,resolve(settings.defaultDir,input),false,generation);
     });
     return true;
   }
@@ -126,16 +122,16 @@ export class FolderSelection {
     const request = this.folderRequests.get(match[1]!);
     if (!request) {
       await this.dependencies.authorize(ctx.chat.id,ctx.from.id);
-      if (!(await this.dependencies.currentAdmin(ctx))) return;
+      if (!(await this.dependencies.isAdmin(ctx.chat.id,ctx.from.id))) return;
       await ctx.answerCallbackQuery('This request is no longer active. Send the task again.');
       const rows = 'reply_markup' in message ? message.reply_markup?.inline_keyboard : undefined;
       if (rows?.length && rows.flat().every(button => 'callback_data' in button && button.callback_data.startsWith(`folder:${match[1]}:`)))
         await ctx.editMessageReplyMarkup({reply_markup:{inline_keyboard:[]}});
       return;
     }
-    if (request.messageId !== message.message_id || ctx.chat.id !== request.source.chat!.id ||
-        !sameTopicDestination(contextDestination(ctx),contextDestination(request.source)) ||
-        (request.authority && ctx.from.id !== request.authority.from!.id)) return;
+    if (request.messageId !== message.message_id || ctx.chat.id !== request.start.origin.destination.chatId ||
+        !sameTopicDestination(contextDestination(ctx),request.start.origin.destination) ||
+        (request.authorityUserId !== undefined && ctx.from.id !== request.authorityUserId)) return;
     if (!(await this.authorize(ctx,request))) {
       await ctx.answerCallbackQuery('Ask a current group administrator to choose or add a folder for this pending task.');
       return;
@@ -154,26 +150,26 @@ export class FolderSelection {
       }
       this.assertActive(request,generation);
       if (action === 'add') {
-        request.authority = ctx;
+        request.authorityUserId = ctx.from!.id;
         request.state = {kind:'entry'};
         await this.show(request,generation,true);
       } else if (action === 'other' || action.startsWith('page')) {
         request.state = {kind:'choose',offset:action === 'other' ? 0 : Number(action.slice(4))};
         await this.show(request,generation);
       } else {
-        request.authority = ctx;
+        request.authorityUserId = ctx.from!.id;
         const state = request.state;
         const path = state.kind === 'create' || state.kind === 'failed' ? state.path :
-          resolve(request.defaultDir,request.options[Number(action)]!);
+          resolve(request.settings.defaultDir,request.settings.options[Number(action)]!);
         await this.useFolder(request,path,state.kind === 'create' || (state.kind === 'failed' && state.create),generation);
       }
     }))) await ctx.answerCallbackQuery('This selection is outdated. Use the current folder buttons.');
   }
   private async authorize(ctx: Context, request: FolderRequest): Promise<boolean> {
     await this.dependencies.authorize(ctx.chat!.id,ctx.from!.id);
-    if (ctx.from!.id !== request.source.from!.id)
-      await this.dependencies.authorize(ctx.chat!.id,request.source.from!.id);
-    return this.dependencies.currentAdmin(ctx);
+    if (ctx.from!.id !== request.start.origin.userId)
+      await this.dependencies.authorize(ctx.chat!.id,request.start.origin.userId);
+    return this.dependencies.isAdmin(ctx.chat!.id,ctx.from!.id);
   }
   private async execute(request: FolderRequest, generation: number, action: () => Promise<void>): Promise<boolean> {
     if (!this.folderRequests.claim(request)) return false;
@@ -183,7 +179,7 @@ export class FolderSelection {
       return true;
     } catch (error) {
       try { this.folderRequests.finish(request,'interrupted',error); }
-      catch (recordError) { console.error('Could not persist folder failure.',{botId:this.dependencies.botId(),token:request.token},recordError); }
+      catch (recordError) { logEvent('error','folder-failure-persistence-failed',{botId:this.dependencies.botId(),token:request.token,originalError:error,error:recordError}); }
       throw error;
     }
   }
@@ -191,16 +187,16 @@ export class FolderSelection {
     const button = (text: string, action: string) => ({text,callback_data:`folder:${request.token}:${revision}:${action}`});
     const state = request.state;
     if (state.kind === 'choose') {
-      const rows = request.options.slice(state.offset,state.offset+8).map((path,index) =>
+      const rows = request.settings.options.slice(state.offset,state.offset+8).map((path,index) =>
         [button(path === '.' ? '<Default>' : path.slice(0,100),String(state.offset+index))]);
       if (state.offset > 0) rows.push([button('Previous folders',`page${Math.max(0,state.offset-8)}`)]);
-      if (state.offset+8 < request.options.length) rows.push([button('Next folders',`page${state.offset+8}`)]);
+      if (state.offset+8 < request.settings.options.length) rows.push([button('Next folders',`page${state.offset+8}`)]);
       rows.push([button('Add folder and use it','add')],[button('Cancel','cancel')]);
-      return {text:request.authority ? 'Choose the runtime folder for this session.' : 'An administrator can approve this task by choosing its runtime folder.',rows};
+      return {text:request.authorityUserId !== undefined ? 'Choose the runtime folder for this session.' : 'An administrator can approve this task by choosing its runtime folder.',rows};
     }
     const actions = state.kind === 'entry' ? [] :
       [button(state.kind === 'create' ? 'Create folder' : 'Retry',state.kind === 'create' ? 'create' : 'retry')];
-    if (state.kind === 'entry' || request.options.length > 1) actions.push(button('Choose another folder','other'));
+    if (state.kind === 'entry' || request.settings.options.length > 1) actions.push(button('Choose another folder','other'));
     actions.push(button('Cancel','cancel'));
     const text = state.kind === 'entry' ? 'Reply with one relative folder path.' :
       state.kind === 'create' ? `Create folder ${state.path}?` : `${state.error}\nThe task is still pending.`;
@@ -211,30 +207,26 @@ export class FolderSelection {
     const {text,rows} = this.view(request,request.revision+1);
     if (newMessage) {
       if (request.messageId) {
-        await request.source.api.editMessageReplyMarkup(request.source.chat!.id,request.messageId,{reply_markup:{inline_keyboard:[]}});
+        await this.dependencies.bot.api.editMessageReplyMarkup(request.start.origin.destination.chatId,request.messageId,{reply_markup:{inline_keyboard:[]}});
         this.assertActive(request,generation);
       }
       // Client::get_reply_markup supports native reply entry with cancellation controls.
       // https://github.com/tdlib/telegram-bot-api/blob/master/telegram-bot-api/Client.cpp#L11049-L11064
       const markup = {inline_keyboard:rows,...(request.state.kind === 'entry' ? {force_reply:true} : {})};
-      const message = await replyTo(request.source,contextDestination(request.source),text,{reply_markup:markup});
+      const message = await sendTo(this.dependencies.bot.api,request.start.origin.destination,text,{reply_markup:markup});
       request.messageId = message.message_id;
       if (request.state.kind === 'entry') this.folderRequests.own(request);
     } else {
-      await request.source.api.editMessageText(request.source.chat!.id,request.messageId,text,{reply_markup:{inline_keyboard:rows}});
+      await this.dependencies.bot.api.editMessageText(request.start.origin.destination.chatId,request.messageId,text,{reply_markup:{inline_keyboard:rows}});
     }
     this.assertActive(request,generation);
     this.folderRequests.save(request);
   }
   private async useFolder(request: FolderRequest, path: string, create: boolean, generation: number): Promise<void> {
-    if (create) {
-      if (!(await this.authorize(request.authority!,request))) throw new Error('Administrator access changed before folder creation.');
-      this.assertActive(request,generation);
-    }
     let cwd: string | undefined;
     try { cwd = await this.resolveFolder(path,create); }
     catch (error) {
-      logEvent('error', 'runtime-folder-selection-failed', {botId:this.dependencies.botId(),chatId:request.source.chat?.id,message:'Runtime folder selection failed.',error});
+      logEvent('error', 'runtime-folder-selection-failed', {botId:this.dependencies.botId(),chatId:request.start.origin.destination.chatId,message:'Runtime folder selection failed.',error});
       request.state = {kind:'failed',path,create,error:error instanceof Error ? error.message : String(error)};
       await this.show(request,generation);
       return;
@@ -244,14 +236,18 @@ export class FolderSelection {
       await this.show(request,generation);
       return;
     }
-    await request.source.api.editMessageText(request.source.chat!.id,request.messageId,`Runtime folder: ${cwd}`,{reply_markup:{inline_keyboard:[]}});
+    await this.dependencies.bot.api.editMessageText(request.start.origin.destination.chatId,request.messageId,`Runtime folder: ${cwd}`,{reply_markup:{inline_keyboard:[]}});
     this.assertActive(request,generation);
-    await this.dependencies.resume(request.continuation,request.source,cwd,request.authority!);
+    await this.dependencies.resume(request.start,cwd,request.authorityUserId);
     this.folderRequests.finish(request,'completed');
   }
   private assertActive(request: FolderRequest, generation: number): void {
+    const settings = this.folderSettings(request.start.origin.destination.chatId);
+    const saved = request.settings;
     if (generation !== this.generation || request.expires <= Date.now() || this.dependencies.stopped() ||
-        refreshTermination(this.dependencies.config) || JSON.stringify(this.folderSettings(request.source.chat!.id)) !== request.fingerprint)
+        refreshTermination(this.dependencies.config) || settings.instanceId !== saved.instanceId ||
+        settings.instanceId !== request.start.instanceId || settings.defaultDir !== saved.defaultDir ||
+        settings.options.length !== saved.options.length || settings.options.some((option,index) => option !== saved.options[index]))
       throw new Error('This folder request is stale. Send the command again.');
   }
   private async resolveFolder(path: string, create: boolean): Promise<string | undefined> {

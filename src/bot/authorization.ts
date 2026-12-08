@@ -139,7 +139,12 @@ commandHelp(chatId: number, admin: boolean): string {
 
 async currentAdmin(ctx: Context): Promise<boolean> {
     if (!ctx.from || ctx.from.is_bot || ctx.chat?.type !== 'supergroup') return false;
-    return isAdministrator(await this.deps.bot.api.getChatMember(ctx.chat.id, ctx.from.id));
+    return this.isAdmin(ctx.chat.id, ctx.from.id);
+  }
+
+async isAdmin(chatId: number, userId: number): Promise<boolean> {
+    const member = await this.deps.bot.api.getChatMember(chatId, userId);
+    return !member.user.is_bot && isAdministrator(member);
   }
 
 async listAdmins(ctx: Context): Promise<void> {

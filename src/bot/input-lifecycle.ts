@@ -1,4 +1,5 @@
-import type { FolderContinuation } from './folder-requests.js';
+import { capturePromptOrigin } from './session-start.js';
+import type { TopicCreation } from './topic-creation.js';
 import { logEvent } from '../logging.js';
 import type { Bot, Context } from 'grammy';
 import type { TopicSession } from '../../shared/contracts.js';
@@ -13,21 +14,17 @@ import { refreshTermination } from '../config.js';
 
 
 export interface InputLifecycleDependencies {
-  readonly admissionEpoch: number;
-  announce(session: TopicSession): Promise<void>;
   applySessionTitle(session: TopicSession): Promise<void>;
   assignedId(chatId: number): number;
   authorize(chatId: number, userId: number, statusOnly?: boolean): Promise<void>;
   bot: Bot<Context>;
-  chooseFolder(source: Context, authority: Context | undefined, continuation: FolderContinuation): Promise<boolean>;
+  startSession: TopicCreation['startSession'];
   closedSessions: Map<string, { generation: number; settled: boolean; pending?: Promise<void>; }>;
   createsTopicWorktrees(chatId: number): boolean;
   currentAdmin(ctx: Context): Promise<boolean>;
   defaultNewTopicSkills(chatId: number): string[];
   delivery: TelegramDelivery;
   dropListener(id: string, reason?: string): void;
-  drainPrompts(session: TopicSession): Promise<void>;
-  folderSettings(chatId: number): { instanceId: number; defaultDir: string; options: string[]; };
   getIconIds(): Promise<Record<KnownTopicActivity, string>>;
   readonly id: number;
   metadataOwners: Map<string, SessionMetadataOwner>;
@@ -35,7 +32,6 @@ export interface InputLifecycleDependencies {
   store: BotOptions['store'];
   offerWorktreeCleanup(session: TopicSession): Promise<void>;
   projectTopicTitle(session: TopicSession, title: string, active: () => boolean): Promise<void>;
-  refreshTopicStatus(session: TopicSession): Promise<void>;
   runBackground(phase: string, operation: (signal: AbortSignal) => Promise<void>, signal?: AbortSignal): Promise<void>;
   sessionAssigned(session: TopicSession): boolean;
   invalidateSession(sessionId: string, reason?: string): void;
@@ -56,7 +52,13 @@ export async function routeLifecycle(deps: InputLifecycleDependencies, ctx: Mess
       if (!session) {
         const title = message.forum_topic_created.name;
         const defaultSkills = deps.defaultNewTopicSkills(ctx.chat.id);
-        await deps.chooseFolder(ctx,undefined,{kind:'manual',title,skills:defaultSkills});
+        await deps.authorize(ctx.chat.id,ctx.from!.id);
+        const authorityUserId = deps.createsTopicWorktrees(ctx.chat.id) && await deps.currentAdmin(ctx) ? ctx.from!.id : undefined;
+        await deps.startSession({
+          origin:capturePromptOrigin(ctx),instanceId:deps.assignedId(ctx.chat.id),
+          target:{kind:'existing',threadId:destination.threadId,name:title},
+          extensions:[],skills:{names:[],topicSkills:defaultSkills},worktree:false,
+        },undefined,authorityUserId);
       }
       return true;
     }

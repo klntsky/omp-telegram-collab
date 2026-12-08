@@ -7,6 +7,8 @@ import { codeHtml } from '../telegram-html.js';
 import { sameTopicDestination } from '../../shared/topic-destination.js';
 import { withCancellation } from '../cancellation.js';
 import type { PresetAction, PresetPanel } from './types.js';
+import { randomBytes } from 'node:crypto';
+import type { TopicDestination } from '../../shared/topic-destination.js';
 
 export interface PresetDependencies {
   botId: number;
@@ -21,8 +23,6 @@ export interface PresetDependencies {
   requireSessionAssignment(session: TopicSession): void;
   assignedId(chatId: number): number;
   settingsAccess(ctx: Context, panel: {chatId: number; instanceId: number}, writable?: boolean): Promise<AppConfig>;
-  authorize(chatId: number, userId: number): Promise<unknown>;
-  currentAdmin(ctx: Context): Promise<boolean>;
 }
 
 export class BotPresets {
@@ -51,6 +51,17 @@ export class BotPresets {
       panel.continuation.check();
     }
     else this.presetSession(panel);
+  }
+  async choosePromptPreset(input: {
+    userId:number; destination:TopicDestination; instanceId:number; cwd:string;
+    sessionId?:string; generation?:number; check():void; resume(name:string):Promise<void>;
+  }): Promise<void> {
+    await this.renderPresetPanel({
+      token:randomBytes(16).toString('base64url'),chatId:input.destination.chatId,destination:input.destination,
+      messageId:0,instanceId:input.instanceId,sessionId:input.sessionId ?? '',generation:input.generation ?? 0,
+      revision:0,expires:Date.now()+30*60_000,choices:[],listOffset:0,detailOffset:0,
+      continuation:{active:true,userId:input.userId,cwd:input.cwd,check:input.check,resume:input.resume},
+    });
   }
   async renderPresetPanel(panel: PresetPanel): Promise<void> {
     this.checkPresetPanel(panel);
@@ -109,7 +120,7 @@ export class BotPresets {
     }
     if (ctx.chat.id !== panel.chatId || message.message_id !== panel.messageId ||
         !sameTopicDestination(contextDestination(ctx), panel.destination)) return;
-    if (panel.continuation && ctx.from?.id !== panel.continuation.source.from?.id) {
+    if (panel.continuation && ctx.from?.id !== panel.continuation.userId) {
       await ctx.answerCallbackQuery({text: 'Only the original requester can choose this preset.'});
       return;
     }
@@ -139,8 +150,6 @@ export class BotPresets {
       await this.dependencies.runtime.modelPresetDetails(panel.instanceId, name, panel.continuation?.cwd ?? this.dependencies.store.getSession(panel.sessionId)?.cwd);
       if (panel.continuation) {
         const pending = panel.continuation;
-        await this.dependencies.authorize(panel.chatId, pending.source.from!.id);
-        if (!(await this.dependencies.currentAdmin(pending.source))) throw new Error('Prompt preparations require a group administrator.');
         pending.check();
         if (panel.expires <= Date.now() || this.presetPanels.get(panel.token) !== panel) return;
         this.presetPanels.delete(panel.token);
@@ -215,14 +224,14 @@ export class BotPresets {
   }
   async replyPresetUsage(ctx: Context, instanceId: number, guidance = ''): Promise<void> {
     const names = await this.dependencies.runtime.availableModelPresets(instanceId);
-    await this.replyPresetText(ctx, `Usage: /modelpreset to list presets, or /modelpreset <name> to switch an idle session.\nAvailable presets:\n${names.length ? names.join('\n') : '(none configured)'}${guidance}`);
+    await this.replyPresetText(contextDestination(ctx), `Usage: /modelpreset to list presets, or /modelpreset <name> to switch an idle session.\nAvailable presets:\n${names.length ? names.join('\n') : '(none configured)'}${guidance}`);
   }
-  async replyPresetText(ctx: Context, text: string, code = false): Promise<void> {
+  async replyPresetText(destination: TopicDestination, text: string, code = false): Promise<void> {
     for (let offset = 0; offset < text.length;) {
       let end = Math.min(offset+4000,text.length);
       if (end < text.length && text.charCodeAt(end-1) >= 0xD800 && text.charCodeAt(end-1) <= 0xDBFF) end--;
       const chunk = text.slice(offset,end);
-      await replyTo(ctx, contextDestination(ctx), code ? codeHtml(chunk) : chunk,
+      await sendTo(this.dependencies.api, destination, code ? codeHtml(chunk) : chunk,
         code ? { parse_mode: 'HTML' } : undefined);
       offset = end;
     }
