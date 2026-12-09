@@ -144,14 +144,28 @@ export class SettingsPanels {
     );
     if (action.kind === 'close') {
       const changes = [...panel.changes.values()].map(
-        ({ label, before, after }) => `${label}: ${before.slice(0, 200)} → ${after.slice(0, 200)}`,
+        ({ label, before, after }) => `${label}: ${before} → ${after}`,
       );
       const summary = changes.length
         ? `Settings closed.\n\nSaved changes\n${changes.join('\n')}`
         : 'Settings closed.\nNo settings changed.';
-      await this.deps.api.editMessageText(panel.chatId, panel.messageId, summary, {
-        reply_markup: { inline_keyboard: [] },
-      });
+      // Keep the full receipt while staying below Telegram's message limit.
+      // TDLib validates UTF-8 and text length in process_input_message_text:
+      // https://github.com/tdlib/td/blob/master/td/telegram/MessageContent.cpp
+      let offset = 0;
+      while (offset < summary.length) {
+        let end = Math.min(offset + 4000, summary.length);
+        if (end < summary.length && /[\uD800-\uDBFF]/.test(summary[end - 1]!)) end--;
+        const text = summary.slice(offset, end);
+        if (offset === 0) {
+          await this.deps.api.editMessageText(panel.chatId, panel.messageId, text, {
+            reply_markup: { inline_keyboard: [] },
+          });
+        } else {
+          await replyTo(ctx, panel.destination, text);
+        }
+        offset = end;
+      }
       panel.choices = [];
       panel.capacityInput = false;
       panel.folderInput = undefined;
