@@ -243,6 +243,8 @@ Proposals send one reply to the original message without copying the prompt. Ord
 
 `/skills` opens a picker bound to the requesting user and source topic, including General. Skill buttons work without Telegram inline mode; when inline mode is enabled, Search opens an inline search for that picker. The inline picker context expires after ten minutes; reopen `/skills` to search again. This does not expire the pending selection.
 
+The skill buttons paginate through the complete mentionable catalog, with up to 20 skills per page and Previous/Next navigation in the same message. Browsing does not change pending selections. Inline search paginates through all matches using Telegram's continuation offset, with up to 50 results per response. Selections from every page retain their original skill identity and accumulate for the next prompt.
+
 Bot messages, skill picker confirmations, and new-topic links stay in their intended destination. General messages do not target an ordinary forum thread; session messages remain in their session topic.
 
 Selections accumulate and persist across service restarts, separately for each bot, chat, topic, and user. A confirmation says “Your next message will mention /skill:name.” `/skills clear` removes that user's pending selection in the current topic. Picking a skill does not submit a prompt.
