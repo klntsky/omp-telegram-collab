@@ -31,7 +31,13 @@ export class ReplyDelivery {
 
   accept(session: TopicSession, ompSessionId: string, entry: SessionEntry, replyTo?: number, historical = false): void {
     if (entry.type !== 'message' || entry.message.role !== 'assistant') return;
-    const text = entry.message.content.filter(part => part.type === 'text').map(part => part.text).join('\n');
+    let text = entry.message.content.filter(part => part.type === 'text').map(part => part.text).join('\n');
+    // Provider failures live outside content, so retain their diagnostic even when
+    // a failed turn has no text. Use the durable queue for live and recovered entries.
+    // https://github.com/can1357/oh-my-pi/blob/main/packages/ai/src/providers/openai-codex-responses.ts
+    if (entry.message.errorMessage) {
+      text = text ? `${text}\n\n${entry.message.errorMessage}` : entry.message.errorMessage;
+    }
     if (!text.trim()) return;
     const store = this.deps.options.store;
     store.replies.stage(session.id, ompSessionId, entry.id,
