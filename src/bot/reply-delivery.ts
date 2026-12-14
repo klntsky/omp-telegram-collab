@@ -36,7 +36,8 @@ export class ReplyDelivery {
     // a failed turn has no text. Use the durable queue for live and recovered entries.
     // https://github.com/can1357/oh-my-pi/blob/main/packages/ai/src/providers/openai-codex-responses.ts
     if (entry.message.errorMessage) {
-      text = text ? `${text}\n\n${entry.message.errorMessage}` : entry.message.errorMessage;
+      const error = `❌ Error: ${entry.message.errorMessage}`;
+      text = text ? `${text}\n\n${error}` : error;
     }
     if (!text.trim()) return;
     const store = this.deps.options.store;
