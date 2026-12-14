@@ -18,6 +18,9 @@ export async function setupOmpEnvironment(t: Pick<TestContext, 'after' | 'signal
 }) {
   const root = await mkdtemp(join(tmpdir(), 'omp-telegram-e2e-'));
   const logDirectory = await mkdtemp(join(tmpdir(), 'omp-telegram-e2e-logs-'));
+  // Stock OMP can leave a pending gh probe after its supervised process exits.
+  // Its isolated state belongs with retained artifacts, not the removed workspace.
+  const nativeStateDirectory = join(logDirectory, 'native-state');
   const tracePath = join(logDirectory, 'events.jsonl');
   await writeFile(tracePath, '', { mode: 0o600 });
   t.diagnostic(`E2E debug artifacts: ${logDirectory}`);
@@ -80,7 +83,7 @@ export async function setupOmpEnvironment(t: Pick<TestContext, 'after' | 'signal
         }
       }
     } catch (error) { log('artifact-copy-error', error); errors.push(error); }
-    try { await cp(join(root, 'xdg-state', 'omp', 'logs'), join(logDirectory, 'native-logs'), { recursive: true }); }
+    try { await cp(join(nativeStateDirectory, 'omp', 'logs'), join(logDirectory, 'native-logs'), { recursive: true }); }
     catch (error) {
       if (!(error instanceof Error && 'code' in error && error.code === 'ENOENT')) { log('artifact-copy-error', error); errors.push(error); }
     }
@@ -94,7 +97,9 @@ export async function setupOmpEnvironment(t: Pick<TestContext, 'after' | 'signal
   t.signal.throwIfAborted();
   const home = join(root, 'home');
   const agent = join(home, '.omp', 'agent');
-  const xdg = Object.fromEntries(['CONFIG', 'DATA', 'STATE', 'CACHE'].map(kind => [`XDG_${kind}_HOME`, join(root, `xdg-${kind.toLowerCase()}`)]));
+  const xdg = Object.fromEntries(['CONFIG', 'DATA', 'STATE', 'CACHE'].map(kind => [
+    `XDG_${kind}_HOME`, kind === 'STATE' ? nativeStateDirectory : join(root, `xdg-${kind.toLowerCase()}`),
+  ]));
   for (const directory of [workspace, dataDir, agent, ...Object.values(xdg).map(directory => join(directory, 'omp'))]) {
     await mkdir(directory, { recursive: true, mode: 0o700 });
   }

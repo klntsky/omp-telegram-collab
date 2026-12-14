@@ -29,7 +29,7 @@ const replyMarkup = z.object({
   inline_keyboard: z.array(z.array(z.object({ callback_data: z.string().optional() }))),
 });
 const panelCall = z.object({
-  method: z.enum(['sendMessage', 'editMessageText']),
+  method: z.enum(['sendMessage', 'editMessageText', 'editMessageReplyMarkup']),
   payload: z.object({ message_thread_id: z.number().optional(), reply_markup: replyMarkup }),
   result: z.object({ ok: z.literal(true), result: z.object({ message_id: z.number(), message_thread_id: z.number().optional() }) }),
 });

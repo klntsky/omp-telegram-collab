@@ -144,7 +144,7 @@ export class SettingsPanels {
     );
     if (action.kind === 'close') {
       const changes = [...panel.changes.values()].map(
-        ({ label, before, after }) => `${label}: ${before.slice(0, 200)} → ${after.slice(0, 200)}`,
+        ({ label, before, after }) => `${label}: ${before} → ${after}`,
       );
       const summary = changes.length
         ? `Settings closed.\n\nSaved changes\n${changes.join('\n')}`
