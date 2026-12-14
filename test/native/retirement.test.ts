@@ -28,8 +28,8 @@ test('idle retirement does not fence a native session waiting for its background
     after: ((close: () => unknown | Promise<unknown>) => { cleanup.push(close); }) as TestContext['after'],
   }, { tools: ['bash'], scenarios: [{ name: 'retirement-background', prompt, steps: [
     { type: 'tool', id: 'call_retirement_background', name: 'bash', arguments: {
-      i: 'Holding native background work', command: 'printf started > retirement-job-started; while :; do sleep 1; done',
-      timeout: 0, async: true,
+      i: 'Holding native background work', command: '{ printf started > retirement-job-started; while :; do sleep 1; done; } &',
+      timeout: 0,
     } },
     { type: 'text', text: 'The background task is running.' },
   ] }] });
@@ -65,7 +65,7 @@ test('idle retirement does not fence a native session waiting for its background
   connection.send({ t: 'prompt', text: prompt });
   const signal = AbortSignal.any([t.signal, AbortSignal.timeout(60000)]);
   await bounded(Promise.race([ended.promise, failed.promise, omp.provider.failure]), signal);
-  // Async admission acknowledges before the shell starts. Wait for its actual
+  // A shell child is admitted before it necessarily runs. Wait for its actual
   // side effect before asking whether background work prevents retirement.
   await waitUntil(async () => {
     try { return await readFile(join(session.cwd, 'retirement-job-started'), 'utf8'); }
