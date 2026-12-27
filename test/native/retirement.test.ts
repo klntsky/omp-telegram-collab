@@ -28,8 +28,9 @@ test('idle retirement does not fence a native session waiting for its background
     after: ((close: () => unknown | Promise<unknown>) => { cleanup.push(close); }) as TestContext['after'],
   }, { tools: ['bash'], scenarios: [{ name: 'retirement-background', prompt, steps: [
     { type: 'tool', id: 'call_retirement_background', name: 'bash', arguments: {
-      i: 'Holding native background work', command: 'printf started > retirement-job-started; while :; do sleep 1; done',
-      timeout: 0, async: true,
+      // Stock OMP registers surviving shell children as native background jobs.
+      // https://github.com/can1357/oh-my-pi/blob/main/docs/tools/bash.md#modes--variants
+      i: 'Holding native background work', command: 'sleep infinity > retirement-job-started &', timeout: 0,
     } },
     { type: 'text', text: 'The background task is running.' },
   ] }] });
@@ -73,7 +74,7 @@ test('idle retirement does not fence a native session waiting for its background
       if (error instanceof Error && 'code' in error && error.code === 'ENOENT') return undefined;
       throw error;
     }
-  }, value => value === 'started', signal);
+  }, value => value !== undefined, signal);
   assert.equal(await runtime.retireIdle(0), 0);
   const descriptor = JSON.parse(await readFile(join(omp.dataDir, 'sessions', session.id, 'lifecycle.json'), 'utf8'));
   assert.notEqual(descriptor.retiring, true);
