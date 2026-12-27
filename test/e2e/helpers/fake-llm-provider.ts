@@ -15,6 +15,12 @@ export interface FakeLlmScenario {
   steps: readonly FakeLlmStep[];
 }
 
+export const fakeLlmModelIds = ['e2e-model', 'e2e-alternate'] as const;
+
+// OMP fingerprints untyped OpenAI-compatible providers with these GETs.
+// https://github.com/can1357/oh-my-pi/blob/main/docs/models.md#detected-endpoint-type
+const engineProbePaths = ['/', '/.well-known/serviceinfo', '/live', '/v1/cluster/auth', '/v1/system/info', '/version'];
+
 const completionMessages = z.array(z.object({
   role: z.string(),
   content: z.unknown(),
@@ -56,6 +62,19 @@ export async function startFakeLlmProvider(options: {
   }
 
   async function respond(request: IncomingMessage, response: ServerResponse): Promise<void> {
+    if (request.method === 'GET' && request.url === '/v1/models') {
+      if (request.headers.authorization !== `Bearer ${apiKey}`)
+        throw new Error('Fake LLM protocol error: expected the fake-only bearer API key');
+      options.log('fake-llm-discovery', { path: request.url, status: 200 });
+      response.writeHead(200, { 'content-type': 'application/json' });
+      response.end(JSON.stringify({ object: 'list', data: fakeLlmModelIds.map(id => ({ id, object: 'model', owned_by: 'fixture' })) }));
+      return;
+    }
+    if (request.method === 'GET' && request.url && engineProbePaths.includes(request.url)) {
+      options.log('fake-llm-discovery', { path: request.url, status: 404 });
+      response.writeHead(404).end();
+      return;
+    }
     const chunks: Buffer[] = [];
     for await (const chunk of request) chunks.push(Buffer.from(chunk));
     const rawBody = Buffer.concat(chunks).toString('utf8');

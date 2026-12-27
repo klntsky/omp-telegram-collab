@@ -6,7 +6,7 @@ import { dirname, join, resolve, sep } from 'node:path';
 import type { TestContext } from 'node:test';
 import { promisify } from 'node:util';
 import { z } from 'zod';
-import { startFakeLlmProvider, type FakeLlmProvider, type FakeLlmScenario } from './fake-llm-provider.js';
+import { fakeLlmModelIds, startFakeLlmProvider, type FakeLlmProvider, type FakeLlmScenario } from './fake-llm-provider.js';
 import { readSessionHistory } from './model-tasks.js';
 import type { TopicSession } from '../../../shared/contracts.js';
 import { errorDiagnostic } from '../../../src/logging.js';
@@ -133,7 +133,7 @@ export async function setupOmpEnvironment(t: Pick<TestContext, 'after' | 'signal
     baseUrl: provider.baseUrl,
     api: 'openai-completions',
     apiKey: provider.apiKey,
-    models: ['e2e-model', 'e2e-alternate'].map(id => ({ id, name: id, reasoning: false, input: ['text', 'image'], supportsTools: true,
+    models: fakeLlmModelIds.map(id => ({ id, name: id, reasoning: false, input: ['text', 'image'], supportsTools: true,
       cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }, contextWindow: 128000, maxTokens: 1024 })),
   } } }), { mode: 0o600 });
   const agentConfigPath = join(agent, 'config.yml');
