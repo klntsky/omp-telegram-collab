@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { it } from 'node:test';
+import { channel } from 'node:diagnostics_channel';
 import type { CollaborationTest } from '../helpers/collaboration-fixture.js';
 import { completeWriteTask, readSessionHistory } from '../helpers/model-tasks.js';
 import type { WorkflowTasks } from './workflow-tasks.js';
@@ -7,7 +8,9 @@ import type { WorkflowTasks } from './workflow-tasks.js';
 export function registerCompositePreparations(getApp: () => CollaborationTest, tasks: Pick<WorkflowTasks,
   'compositeSeed' | 'compositeSelected' | 'compositeRecovered' | 'compositeNew'>): void {
   // Permanent: Preparation-only commands must preserve stale skills and earlier successful
-  // changes after a later failure, without queuing a task; task-bearing queue cases cannot prove this.
+  // changes after a later failure, without queuing a task. A recovered automatic
+  // worktree rejection must release its queue head while retaining native diagnostics
+  // and the saved cwd/model, so a later real Telegram task can execute successfully.
   it('composite preparations preserve stale skills, survive later failures, and create without tasks', async t => {
     const app = getApp();
 
@@ -74,7 +77,33 @@ export function registerCompositePreparations(getApp: () => CollaborationTest, t
     await assertModel(session.id, 'e2e-model');
     assert.equal(app.store.getSession(session.id)!.cwd, session.cwd);
     assert.equal(app.store.promptQueue.has(session.id), false);
-    await run(tasks.compositeRecovered, 'e2e-model', session.threadId);
+    const branch = `t.me/c/${String(session.chatId).replace(/^-100/, '')}/${session.threadId}`;
+    await app.omp.git(session.cwd, 'branch', branch);
+    // Restore a previously admitted automatic-preparation queue head, as startup
+    // recovery does. Telegram traffic and native rejection remain entirely real.
+    const receipt = await app.send('/status', session.threadId);
+    await app.waitForMessageHandled(receipt.id);
+    const rejectedId = app.store.promptQueue.enqueue(session.id, receipt.id,
+      app.telegram.user.account.id, app.telegram.user.account.id,
+      {text: 'Task whose automatic worktree preparation must be rejected'},
+      {automaticWorktree: true});
+    const failures: Array<{promptId: number; outcome: string; error: {message: string}}> = [];
+    const logs = channel('omp-telegram.log');
+    const observe = (record: unknown) => {
+      const event = JSON.parse(String(record));
+      if (event.event === 'prompt.worktree.failed' && event.promptId === rejectedId) failures.push(event);
+    };
+    logs.subscribe(observe);
+    try {
+      await run(tasks.compositeRecovered, 'e2e-model', session.threadId);
+      assert.equal(app.store.getSession(session.id)!.cwd, session.cwd);
+      assert.equal(await app.omp.git(session.cwd, 'rev-parse', `refs/heads/${branch}`),
+        await app.omp.git(session.cwd, 'rev-parse', 'HEAD'));
+      assert.deepEqual(failures.map(failure => ({outcome: failure.outcome, message: failure.error.message})), [{
+        outcome: 'rejected',
+        message: `Worktree creation failed: Branch '${branch}' already exists; pick another name.`,
+      }]);
+    } finally { logs.unsubscribe(observe); }
     await app.sendAndWait('/kill', session.threadId);
 
     const previousIds = new Set(app.store.listSessions(app.telegram.bot.id).map(value => value.id));

@@ -6,6 +6,7 @@ import { AuthorizationDeniedError, PromptPreparationRejectedError } from './type
 import { SessionCapacityError, SessionRetiringError } from '../runtime/types.js';
 import { topicDestination } from '../../shared/topic-destination.js';
 import { logEvent } from '../logging.js';
+import { WorktreePreparationError } from '../runtime/worktree.js';
 
 export interface PromptWorkerDependencies {
   options: Pick<BotOptions, 'config' | 'store' | 'runtime'>;
@@ -125,21 +126,30 @@ export class PromptWorker {
     try {
       await authorize();
       let preparation = queued.preparation;
+      // Persist admission before native side effects. After restart there is no
+      // proof whether relocation completed, so this queue head must not replay.
+      if (preparation?.worktreeAttempted) throw new WorktreePreparationError('uncertain',
+        new Error('Worktree preparation was interrupted; its effects are uncertain. The worktree was not retried.'));
       if (preparation?.skills?.length) {
         const available = await this.deps.options.runtime.listSkills(session.instanceId, session);
         const missing = preparation.skills.filter(name => !available.some(skill => skill.name === name));
         if (missing.length) throw new PromptPreparationRejectedError(`Skills are no longer available: ${missing.map(name => `/skill:${name}`).join(', ')}. Use /skills clear for explicit selections. Restore a missing topic-default skill, or create a new topic after changing the forum default.`);
       }
       if (preparation?.automaticWorktree) {
-        await this.deps.createTopicWorktree(session, authorize);
-        preparation = {...preparation, automaticWorktree: false};
+        preparation = {...preparation, worktreeAttempted: true};
         store.promptQueue.replacePreparation(queued.id, preparation);
+        await this.deps.createTopicWorktree(session, authorize);
+        preparation = {...preparation, automaticWorktree: false, worktreeAttempted: false};
+        try { store.promptQueue.replacePreparation(queued.id, preparation); }
+        catch (error) {
+          throw new WorktreePreparationError('uncertain', error instanceof Error ? error : new Error(String(error)));
+        }
         this.deps.dropListener(session.id);
       }
       if (preparation && (preparation.extensions?.length || preparation.preset !== undefined)) {
         await this.deps.prepareQueuedPrompt(session, preparation.extensions ?? [], authorize,
-          (extensions, preset) => {
-            preparation = {...preparation, extensions, preset};
+          (extensions, preset, worktreeAttempted = false) => {
+            preparation = {...preparation, extensions, preset, worktreeAttempted};
             store.promptQueue.replacePreparation(queued.id, preparation);
           }, preparation.preset);
         preparation = {...preparation, extensions: []};
@@ -170,8 +180,24 @@ export class PromptWorker {
         store.promptQueue.markSubmitted(queued.id, submissionId, Date.now() + this.deps.options.config.omp.startupTimeoutMs);
       });
     } catch (error) {
+      // Clear confirmed-unsent provenance even on shutdown cancellation. Native
+      // admission failures are raw; any post-spawn failure is explicitly typed.
+      if (!(error instanceof WorktreePreparationError) && queued.preparation?.worktreeAttempted !== true) {
+        const current = store.promptQueue.first(session.id);
+        if (current?.id === queued.id && current.preparation?.worktreeAttempted)
+          store.promptQueue.replacePreparation(queued.id, {...current.preparation, worktreeAttempted: false});
+      }
       // Maintenance cancellation may interrupt a shared native operation before authorize can observe closure.
       if (error === cancellation || (this.deps.shutdown.aborted && error === this.deps.shutdown.reason)) return;
+      if (error instanceof WorktreePreparationError) {
+        // The queue owns this terminal attempt before delivery, so a failed
+        // Telegram report cannot make a later message repeat the native command.
+        logEvent('error', 'prompt.worktree.failed', { sessionId: session.id, promptId: queued.id, outcome: error.outcome, error });
+        store.promptQueue.remove(queued.id);
+        try { await this.deps.reportQueuedFailure(session, error); }
+        catch (reportError) { throw new AggregateError([error, reportError], `${error.message}\n${reportError instanceof Error ? reportError.message : String(reportError)}`); }
+        return;
+      }
       if (error instanceof PromptPreparationRejectedError) {
         try { await this.deps.reportQueuedFailure(session, error); }
         catch (reportError) { throw new AggregateError([error, reportError], `${error.message}\n${reportError instanceof Error ? reportError.message : String(reportError)}`); }
