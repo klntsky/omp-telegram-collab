@@ -22,7 +22,8 @@ import { setupOmpEnvironment } from '../e2e/helpers/omp-environment.js';
 // supervisor holding history ownership; authorization refusal must release its
 // admission fence. A native branch collision must be distinguished from ambiguous
 // relocation failures without changing the rejected session's binding. Failed
-// process creation must retain its OS error so the same operation remains retryable.
+// process creation or stalled extension startup must remain retryable because
+// neither reached native worktree dispatch.
 // An extension-defined persisted model must survive native relocation; built-in
 // model fixtures cannot catch accidentally disabling provider registration.
 test('worktree preparation excludes concurrent writers and releases its admission fence after authorization failure', { timeout: 120000 }, async t => {
@@ -40,7 +41,18 @@ test('worktree preparation excludes concurrent writers and releases its admissio
     after: ((close: () => unknown | Promise<unknown>) => { cleanup.push(close); }) as TestContext['after'],
   }, { scenarios: [] });
   const extension = join(omp.dataDir, 'native-provider.mjs');
-  await writeFile(extension, `export default function (pi) {
+  const startupMode = join(omp.dataDir, 'startup-mode');
+  await writeFile(startupMode, 'ready');
+  await writeFile(extension, `import { readFile, writeFile } from 'node:fs/promises';
+  import { setTimeout } from 'node:timers/promises';
+  export default function (pi) {
+    pi.on('session_start', async () => {
+      if (await readFile(${JSON.stringify(startupMode)}, 'utf8') === 'stall') {
+        await writeFile(${JSON.stringify(startupMode)}, 'entered');
+        // The real subprocess must stay alive until the bridge's deadline kills it.
+        await setTimeout(60000);
+      }
+    });
     pi.registerProvider("native-extension", {
       baseUrl: ${JSON.stringify(omp.provider.baseUrl)}, apiKey: "fixture-extension-key",
       api: "openai-completions",
@@ -169,6 +181,26 @@ test('worktree preparation excludes concurrent writers and releases its admissio
       error instanceof Error && !(error instanceof WorktreePreparationError) &&
       'code' in error && error.code === 'ENOENT');
   } finally { config.omp.executable = omp.executable; }
+  await rm(rpcConfig, {force: true});
+  const startupTimeoutMs = config.omp.startupTimeoutMs;
+  try {
+    await assert.rejects(runtime.worktree(session, 'prepared-worktree', async () => {
+      // Stall the real RPC extension after preset discovery, which uses OMP too.
+      try { await readFile(rpcConfig); }
+      catch (error) {
+        if (error instanceof Error && 'code' in error && error.code === 'ENOENT') return;
+        throw error;
+      }
+      await writeFile(startupMode, 'stall');
+      config.omp.startupTimeoutMs = 4000;
+    }), error =>
+      error instanceof Error && !(error instanceof WorktreePreparationError) &&
+      error.message.includes('OMP worktree command timed out'));
+    assert.equal(await readFile(startupMode, 'utf8'), 'entered');
+  } finally {
+    config.omp.startupTimeoutMs = startupTimeoutMs;
+    await writeFile(startupMode, 'ready');
+  }
   await runtime.worktree(session, 'prepared-worktree');
   await omp.assertWorktree(session, 'prepared-worktree');
   assert.deepEqual(await runtime.existingBinding(session), original);

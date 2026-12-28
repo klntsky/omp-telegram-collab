@@ -288,9 +288,6 @@ export function createWorktree(deps: WorktreeDependencies): RuntimeWorktree {
       '--cwd', pin.cwd, '--config', config, '--no-title',
       '--no-skills', '--no-rules', '--no-context-files', '--no-ui', '--no-lsp',
     ], { cwd: pin.cwd, env: childEnvironment(), stdio: ['pipe', 'pipe', 'pipe'] });
-    // Node emits spawn only after successful process creation. An error without
-    // spawn (ENOENT/EAGAIN) proves no native command executed and is retryable.
-    child.once('spawn', started);
     deps.skillProcesses.add(child);
     let buffer = '';
     let diagnostics = '';
@@ -318,7 +315,13 @@ export function createWorktree(deps: WorktreeDependencies): RuntimeWorktree {
           if (frame.type === 'command_output' && typeof frame.text === 'string') outputs.push(frame.text);
           if (frame.type !== 'response') continue;
           if (frame.success !== true) throw new Error(typeof frame.error === 'string' ? frame.error : 'OMP worktree RPC failed');
-          if (frame.id === 'worktree') {
+          if (frame.id === 'ready') {
+            if (failure) continue;
+            if (!record(frame.data) || frame.data.sessionId !== pin.sessionId)
+              throw new Error('Native OMP worktree returned an invalid session identity');
+            started();
+            child.stdin.write(`${JSON.stringify({ id: 'worktree', type: 'prompt', message: `/worktree${branch ? ` ${branch}` : ''}` })}\n`);
+          } else if (frame.id === 'worktree') {
             if (!record(frame.data) || frame.data.agentInvoked !== false) throw new Error('OMP worktree unexpectedly invoked an agent');
             child.stdin.write(`${JSON.stringify({ id: 'state', type: 'get_state' })}\n`);
           } else if (frame.id === 'state') {
@@ -343,7 +346,10 @@ export function createWorktree(deps: WorktreeDependencies): RuntimeWorktree {
       else resolve();
     });
     child.stdin.on('error', error => { failure ??= error; });
-    child.stdin.write(`${JSON.stringify({ id: 'worktree', type: 'prompt', message: `/worktree${branch ? ` ${branch}` : ''}` })}\n`);
+    // RPC holds get_state until extension startup completes. Until its response,
+    // no mutating request has been sent, so a startup failure is safe to retry.
+    // https://github.com/can1357/oh-my-pi/blob/v19.6.0/packages/coding-agent/src/modes/rpc/rpc-mode.ts#L2087-L2112
+    child.stdin.write(`${JSON.stringify({ id: 'ready', type: 'get_state' })}\n`);
     try {
       await completion;
       return { text: outputs.join('\n'), state: state! };
