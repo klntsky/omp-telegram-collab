@@ -1,5 +1,6 @@
 import { randomBytes } from 'node:crypto';
 import type { Context } from 'grammy';
+import type { InlineKeyboardMarkup } from 'grammy/types';
 import type { TopicSession } from '../shared/contracts.js';
 import type { Store, PendingSkillKey } from './store.js';
 import { sameTopicDestination } from '../shared/topic-destination.js';
@@ -33,6 +34,24 @@ export class SkillPicker {
   private prune(): void {
     for (const [token, picker] of this.pickers) if (picker.expires <= Date.now()) this.pickers.delete(token);
   }
+  private keyboard(token: string, picker: Picker, offset: number): InlineKeyboardMarkup {
+    const navigation = [];
+    if (offset > 0) navigation.push({ text: 'Previous', callback_data: `skills:page:${token}:${offset - 20}` });
+    if (offset + 20 < picker.skills.length) navigation.push({ text: 'Next', callback_data: `skills:page:${token}:${offset + 20}` });
+    return { inline_keyboard: [
+      [{ text: 'Search skills', switch_inline_query_current_chat: `skills ${token} ` }],
+      ...picker.skills.slice(offset, offset + 20).map((skill, index) => [
+        { text: `/skill:${skill.name}`, callback_data: `skills:add:${token}:${offset + index}` },
+      ]),
+      ...(navigation.length ? [navigation] : []),
+      [{ text: 'Clear skills', callback_data: `skills:clear:${token}` }],
+    ] };
+  }
+  private cursor(value: string): number | undefined {
+    if (!/^(0|[1-9]\d*)$/.test(value)) return undefined;
+    const offset = Number(value);
+    return Number.isSafeInteger(offset) ? offset : undefined;
+  }
   async open(ctx: Context, session?: TopicSession, clear = false): Promise<void> {
     const key = this.key(ctx);
     await this.options.authorize(key.destination.chatId, key.userId);
@@ -51,14 +70,11 @@ export class SkillPicker {
     this.prune();
     if (this.pickers.size >= 1024) throw new Error('Too many active skill pickers. Try again after a picker expires.');
     const token = randomBytes(12).toString('hex');
-    this.pickers.set(token, { key, instanceId, cwd, skills, expires: Date.now() + 600000 });
+    const picker = { key, instanceId, cwd, skills, expires: Date.now() + 600000 };
+    this.pickers.set(token, picker);
     const pending = this.options.store.getPendingSkills(key);
     await replyTo(ctx, contextDestination(ctx), `${pending.length ? `Your next message will mention ${pending.map(name => `/skill:${name}`).join(', ')}.` : 'No skills selected.'}\nChoose skills for your next prompt. In General, send /p or /new followed by your task.${unsupported ? `\n${unsupported} skill name(s) cannot be represented as /skill:name because they contain whitespace or control/path characters.` : ''}`, {
-      reply_markup: { inline_keyboard: [
-        [{ text: 'Search skills', switch_inline_query_current_chat: `skills ${token} ` }],
-        ...skills.slice(0, 20).map((skill, index) => [{ text: `/skill:${skill.name}`, callback_data: `skills:add:${token}:${index}` }]),
-        [{ text: 'Clear skills', callback_data: `skills:clear:${token}` }],
-      ] },
+      reply_markup: this.keyboard(token, picker, 0),
     });
   }
   async choose(ctx: Context, name: string, session?: TopicSession): Promise<void> {
@@ -89,21 +105,47 @@ export class SkillPicker {
     const session = this.options.store.getTopic({botId:picker.key.botId,destination:picker.key.destination});
     if ((session?.cwd ?? this.options.cwd(picker.key.destination.chatId)) !== picker.cwd) throw new Error('The skill discovery directory changed');
     const query = (match![2] ?? '').trim().toLowerCase();
-    await ctx.answerInlineQuery(picker.skills.flatMap((skill, index) => {
-      if (!`${skill.name} ${skill.description}`.toLowerCase().includes(query)) return [];
-      const text = `/skill:${skill.name}`;
-      return [{ type: 'article' as const, id: `${match![1]}:${index}`, title: text,
-        description: skill.description.slice(0, 256), input_message_content: {
-          message_text: `<a href="${escapeHtml(`https://t.me/${this.options.username()}?start=skill_${match![1]}_${index}`)}">${escapeHtml(text)}</a>`,
-          parse_mode: 'HTML' as const,
-        } }];
-    }).slice(0, 50), { cache_time: 0, is_personal: true });
+    const offset = this.cursor(ctx.inlineQuery.offset || '0');
+    const results = [];
+    let nextOffset = '';
+    if (offset !== undefined && offset < picker.skills.length) {
+      // Resume at the next matching catalog index, preserving IDs without allocating every result.
+      // Client::process_answer_inline_query_query passes next_offset through unchanged:
+      // https://github.com/tdlib/telegram-bot-api/blob/master/telegram-bot-api/Client.cpp
+      for (let index = offset; index < picker.skills.length; index++) {
+        const skill = picker.skills[index]!;
+        if (!`${skill.name} ${skill.description}`.toLowerCase().includes(query)) continue;
+        if (results.length === 50) { nextOffset = String(index); break; }
+        const text = `/skill:${skill.name}`;
+        results.push({ type: 'article' as const, id: `${match![1]}:${index}`, title: text,
+          description: skill.description.slice(0, 256), input_message_content: {
+            message_text: `<a href="${escapeHtml(`https://t.me/${this.options.username()}?start=skill_${match![1]}_${index}`)}">${escapeHtml(text)}</a>`,
+            parse_mode: 'HTML' as const,
+          } });
+      }
+    }
+    await ctx.answerInlineQuery(results, { cache_time: 0, is_personal: true, next_offset: nextOffset });
   }
   async callback(ctx: Context, data: string, session?: TopicSession): Promise<boolean> {
-    const match = data.match(/^skills:(add|clear):([a-f0-9]{24})(?::(\d+))?$/);
+    const match = data.match(/^skills:(add|clear|page):([a-f0-9]{24})(?::(\d+))?$/);
     if (!match) return false;
     const message = ctx.callbackQuery && 'message' in ctx.callbackQuery ? ctx.callbackQuery.message : undefined;
     if (!message || !('from' in message) || message.from?.id !== this.options.botId()) return true;
+    if (match[1] === 'page') {
+      await ctx.answerCallbackQuery();
+      const picker = await this.validate(ctx, match[2]!, session);
+      if (!picker) return true;
+      const offset = this.cursor(match[3] ?? '');
+      if (offset === undefined || offset % 20 !== 0 || offset > Math.max(0, picker.skills.length - 1)) {
+        await replyTo(ctx, contextDestination(ctx), 'This skill page is invalid. Open /skills again.');
+        return true;
+      }
+      const replyMarkup = this.keyboard(match[2]!, picker, offset);
+      if (JSON.stringify(message.reply_markup) !== JSON.stringify(replyMarkup)) {
+        await ctx.editMessageReplyMarkup({ reply_markup: replyMarkup });
+      }
+      return true;
+    }
     await this.select(ctx, match[2]!, match[1] === 'clear' ? undefined : Number(match[3]), session);
     return true;
   }
@@ -121,17 +163,9 @@ export class SkillPicker {
     await this.select(ctx, match[1]!, Number(match[2]), session);
   }
   private async select(ctx: Context, token: string, index: number | undefined, session?: TopicSession): Promise<void> {
-    this.prune();
-    const picker = this.pickers.get(token);
+    const picker = await this.validate(ctx, token, session);
+    if (!picker) return;
     const key = this.key(ctx);
-    if (!picker || picker.key.userId !== key.userId || !sameTopicDestination(picker.key.destination, key.destination)) {
-      await replyTo(ctx, contextDestination(ctx), 'This skill picker belongs to another user or topic, or expired. Open /skills here.');
-      return;
-    }
-    await this.options.authorize(key.destination.chatId, key.userId);
-    if (this.options.instanceId(key.destination.chatId) !== picker.instanceId) throw new Error('The group instance assignment changed');
-    if ((session?.cwd ?? this.options.cwd(key.destination.chatId)) !== picker.cwd) throw new Error('The skill discovery directory changed');
-    if (session && session.status !== 'open') { await replyTo(ctx, contextDestination(ctx), 'Reopen this topic before selecting skills.'); return; }
     if (index === undefined) this.options.store.clearPendingSkills(key);
     else {
       const skill = picker.skills[index];
@@ -147,5 +181,23 @@ export class SkillPicker {
       reply_markup: { inline_keyboard: [[{ text: 'Add another skill', switch_inline_query_current_chat: `skills ${token} ` }],
         [{ text: 'Clear skills', callback_data: `skills:clear:${token}` }]] },
     });
+  }
+  private async validate(ctx: Context, token: string, session?: TopicSession): Promise<Picker | undefined> {
+    this.prune();
+    const picker = this.pickers.get(token);
+    const key = this.key(ctx);
+    if (!picker || picker.key.userId !== key.userId || !sameTopicDestination(picker.key.destination, key.destination)) {
+      await replyTo(ctx, contextDestination(ctx), 'This skill picker belongs to another user or topic, or expired. Open /skills here.');
+      return;
+    }
+    await this.options.authorize(key.destination.chatId, key.userId);
+    if (this.options.instanceId(key.destination.chatId) !== picker.instanceId) throw new Error('The group instance assignment changed');
+    const currentSession = session ?? this.options.store.getTopic({ botId: key.botId, destination: key.destination });
+    if ((currentSession?.cwd ?? this.options.cwd(key.destination.chatId)) !== picker.cwd) throw new Error('The skill discovery directory changed');
+    if (currentSession && currentSession.status !== 'open') {
+      await replyTo(ctx, contextDestination(ctx), 'Reopen this topic before selecting skills.');
+      return;
+    }
+    return picker;
   }
 }

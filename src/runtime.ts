@@ -6,8 +6,8 @@ import type { AppConfig, HostBinding, TopicSession } from '../shared/contracts.j
 import { refreshTermination } from './config.js';
 import { HistoryWatch } from './history-watch.js';
 import { connectCollab, readCollabState } from './collab.js';
-import type { Omp } from './omp.js';
-import { SessionRetiringError, type ForkTarget, type ManagedHost } from './runtime/types.js';
+import type { ForkTarget, Omp } from './omp.js';
+import { SessionRetiringError, type ManagedHost } from './runtime/types.js';
 import { FORBIDDEN_ARGS } from './runtime/arguments.js';
 import { record } from './runtime/values.js';
 import { createFork, type RuntimeFork } from './runtime/fork.js';

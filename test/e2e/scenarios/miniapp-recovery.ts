@@ -7,6 +7,7 @@ import { interruptManagedRelay } from '../helpers/relay.js';
 import test from 'node:test';
 import { SessionRetiringError } from '../../../src/runtime/types.js';
 import { waitUntil } from '../helpers/async.js';
+import { telegramTestTimeouts } from '../../../scripts/lib/telegram-test-deadline.js';
 
 export function registerMiniAppRecovery(): void {
 // Provision the short independent case after the long shared workflows:
@@ -16,7 +17,7 @@ export function registerMiniAppRecovery(): void {
 // Permanent: A relay lost during gateway setup must reconnect to the same live host,
 // not end the viewer or advance its generation; explicit /kill must still end it.
 // Unlike draining recovery, this distinguishes transient setup loss from terminal shutdown.
-test('Mini App recovers when the managed local relay stops during gateway setup', {timeout: 480000}, async t => {
+test('Mini App recovers when the managed local relay stops during gateway setup', {timeout: telegramTestTimeouts.provision + 480000}, async t => {
   const task = createWriteTask('miniapp-setup-recovery');
   const app = await setupCollaborationTest(t, {scenarios: [writeScenario(task)]});
   await enrollForum(app);
@@ -44,7 +45,7 @@ test('Mini App recovers when the managed local relay stops during gateway setup'
 // Permanent: Restarted draining hosts must remain readable without admitting new writes.
 // Relay recovery and rejected queued work must preserve the existing feed until admitted
 // work finishes, unlike the active-host setup recovery case above.
-test('Mini App observes draining work across restart without reopening mutation admission', {timeout: 480000}, async t => {
+test('Mini App observes draining work across restart without reopening mutation admission', {timeout: telegramTestTimeouts.provision + 480000}, async t => {
   const task = createWriteTask('miniapp-draining-work');
   const nextTask = createWriteTask('miniapp-after-draining');
   const app = await setupCollaborationTest(t, {scenarios: [questionScenario(task), writeScenario(nextTask)]});

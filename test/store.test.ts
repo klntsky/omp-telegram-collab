@@ -196,7 +196,7 @@ test('current sessions retain pending tasks and delivery metadata across a disk 
   try {
     const original = store.createSession(topic, 'Pending task', { kind: 'managed' }, {prompt:{messageId:1,userId:123,authorityUserId:456,content:{text:'Pending instruction'}}});
     store.markSnapshot(original.id);
-    store.replies.stage(original.id, 'omp-session', 'saved-reply', null, ['first', 'second'], 77, 0);
+    store.replies.stage(original.id, 'omp-session', 'saved-reply', ['first', 'second'], 77, 0);
     const reply = store.replies.pending(original.id)[0]!;
     store.replies.confirm(reply, chatId, 78);
     store.advanceSessionGeneration(original.id);
@@ -211,7 +211,7 @@ test('current sessions retain pending tasks and delivery metadata across a disk 
     assert.equal(store.hasSnapshot(original.id), true);
     assert.deepEqual(store.replies.pending(original.id), [{...reply,nextPart:1}]);
     assert.deepEqual(store.getMessageAnchor(original.id, 'omp-session', chatId, 78),
-      {ompSessionId:'omp-session',entryId:'saved-reply',parentEntryId:null,kind:'assistant',partIndex:0});
+      {ompSessionId:'omp-session',entryId:'saved-reply',kind:'assistant',partIndex:0});
     assert.equal(store.getReplyTarget(original.id), 77);
     assert.throws(() => store.createSession({ ...topic, instanceId: 2, cwd: '/work/other' }, 'Retarget'), /history belongs/);
     assert.deepEqual(store.getSession(original.id), original);

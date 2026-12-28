@@ -4,14 +4,15 @@ import { chmod, readFile, stat, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { z } from 'zod';
 import { type CollaborationTest } from '../helpers/collaboration-fixture.js';
-import { clickPanel, createManagedTopic, openPanel } from '../helpers/telegram-actions.js';
+import { clickPanel, createManagedTopic, openPanel, waitForPanelRetired } from '../helpers/telegram-actions.js';
 import { completeWriteTask, taskInput } from '../helpers/model-tasks.js';
 import { it } from 'node:test';
 import type { WorkflowTasks } from './workflow-tasks.js';
 
 export function registerForumDefaults(getApp: () => CollaborationTest, tasks: Pick<WorkflowTasks, 'defaultsFirst' | 'defaultsUnchanged' | 'defaultsSwitched' | 'defaultsBusy' | 'defaultsManual' | 'defaultsNext'>): void {
   // Permanent: New topics must snapshot defaults and consume first-prompt skills exactly once,
-  // despite later settings changes; explicit preparations do not exercise inherited state.
+  // despite later settings changes; saving from preset details must persist the
+  // selected default and retire its controls without altering the session binding.
   it('forum model presets and first-prompt skills', async t => {
     const app = getApp();
     const originalAgentConfig = await readFile(app.omp.agentConfigPath, 'utf8');
@@ -80,6 +81,11 @@ export function registerForumDefaults(getApp: () => CollaborationTest, tasks: Pi
       await chmod(app.config.configPath, mode);
     }
     assert.equal(savedChat().default_model_preset, 'e2e-alternate');
+    const savedDefaultStart = app.apiCalls.length;
+    await clickPanel(app, presets, 0);
+    await waitForPanelRetired(app, presets, savedDefaultStart);
+    // The selected details came from the first entry on the second catalog page.
+    assert.equal(savedChat().default_model_preset, names[8]);
     const switched = await app.sendAndWait(`/p ${tasks.defaultsSwitched.prompt}`, session.threadId);
     await completeWriteTask(app, tasks.defaultsSwitched, switched, session.threadId);
     assert.equal(app.omp.provider.requests.get(tasks.defaultsSwitched.name)![0]!.model, 'e2e-model');
@@ -87,6 +93,7 @@ export function registerForumDefaults(getApp: () => CollaborationTest, tasks: Pi
     assert.equal(await readFile(join(app.omp.dataDir, 'sessions', session.id, 'binding.json'), 'utf8'), binding);
     assert.equal(await readFile(app.omp.agentConfigPath, 'utf8'), configuredAgentConfig);
     await app.sendAndWait('/kill', session.threadId);
+    await chooseDefault('default_model_preset', 'e2e-alternate');
 
     const manual = await createManagedTopic(app);
     assert.deepEqual(app.store.getNewTopicSkills(manual.id), ['e2e-review', 'e2e-z-followup']);

@@ -92,11 +92,31 @@ export function registerWorktreesAndForks(getApp: () => CollaborationTest, tasks
       assert.deepEqual(await app.runtime.resolveExisting(session), sourceHost);
       const forkCalls = app.apiCalls.slice(forkCallStart);
       const internalChat = String(session.chatId).replace(/^-100/, '');
-      assert.ok(deliveredMessageLinks(forkCalls, session.threadId).some(link =>
-        link.hostname === 't.me' && link.pathname === `/c/${internalChat}/${fork.threadId}`));
-      assert.ok(deliveredMessageLinks(forkCalls, fork.threadId).some(link =>
+      const destinationLinks = deliveredMessageLinks(forkCalls, session.threadId);
+      const sourceLinks = deliveredMessageLinks(forkCalls, fork.threadId);
+      const linkDiagnostic = JSON.stringify({
+        task: task.name, sourceThreadId: session.threadId, forkThreadId: fork.threadId,
+        anchorMessageId: replyId ?? command.id,
+        destinationLinks: destinationLinks.map(String), sourceLinks: sourceLinks.map(String),
+        deliveries: forkCalls.filter(call => call.method === 'sendMessage').map(call => {
+          const payload = call.payload as { chat_id?: unknown; message_thread_id?: unknown };
+          const response = call.result as {
+            ok?: unknown; description?: unknown;
+            result?: { message_id?: unknown; message_thread_id?: unknown; entities?: unknown };
+          };
+          return {
+            chatId: payload.chat_id, requestedThreadId: payload.message_thread_id,
+            ok: response.ok, description: response.description,
+            messageId: response.result?.message_id, deliveredThreadId: response.result?.message_thread_id,
+            entities: response.result?.entities,
+          };
+        }),
+      });
+      assert.ok(destinationLinks.some(link =>
+        link.hostname === 't.me' && link.pathname === `/c/${internalChat}/${fork.threadId}`), linkDiagnostic);
+      assert.ok(sourceLinks.some(link =>
         link.hostname === 't.me' && link.pathname === `/c/${internalChat}/${replyId ?? command.id}` &&
-        link.searchParams.get('thread') === String(session.threadId)));
+        link.searchParams.get('thread') === String(session.threadId)), linkDiagnostic);
       const forkHistory = (await readSessionHistory(app.omp.dataDir, fork.id)).trim().split('\n').map(line => JSON.parse(line));
       const forkHeader = forkHistory.find(entry => entry.type === 'session');
       assert.ok(forkHeader);

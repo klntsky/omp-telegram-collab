@@ -21,13 +21,6 @@ export class SessionTitleUnsupportedError extends Error {
   }
 }
 
-export interface ForkTarget {
-  ompSessionId: string;
-  entryId: string;
-  parentEntryId: string | null;
-  kind: 'assistant' | 'collab-prompt';
-}
-
 export interface RegistryHost {
   instanceId: string;
   sessionId: string;

@@ -159,6 +159,10 @@ export class BotPresets {
         writeConfig(config);
         const live = this.dependencies.config.instances.find(instance => instance.id === panel.instanceId)!.chats.find(chat => chat.botId === this.dependencies.botId && chat.chatId === panel.chatId)!;
         live.default_model_preset = name;
+        await ctx.editMessageText(`Forum default model preset saved: ${name}`, {reply_markup: {inline_keyboard: []}});
+        this.presetPanels.delete(panel.token);
+        await ctx.answerCallbackQuery({text: 'Forum default model preset saved.'});
+        return;
       } else {
         const session = this.presetSession(panel);
         const authorizeMutation = async () => {

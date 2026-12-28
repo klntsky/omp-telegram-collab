@@ -69,8 +69,8 @@ export async function startFakeLlmProvider(options: {
     if (request.method === 'GET' && request.url === '/v1/models') {
       options.log('fake-llm-request', { ...metadata, body: rawBody });
       if (rawBody !== '') throw new Error('Fake LLM protocol error: model catalog request must have no body');
-      // Catalog callers are short-lived native OMP commands. Close discovery connections
-      // after their response instead of retaining idle sockets across process teardown.
+      // Discovery subprocesses exit after probing; close their idle HTTP sockets
+      // here so process teardown cannot reset a pooled connection as a test failure.
       response.writeHead(200, { 'content-type': 'application/json', connection: 'close' });
       response.end(JSON.stringify({
         object: 'list',
