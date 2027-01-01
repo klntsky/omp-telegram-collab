@@ -84,7 +84,12 @@ export class PromptLedger {
       if (previous) {
         if (typeof previous.message_id === 'number') {
           const session = this.getSession(sessionId)!;
-          this.recordMessageAnchor(sessionId, session.chatId, previous.message_id, {...anchor, kind:'collab-prompt', partIndex:0});
+          // Collab omits lifecycle entries from its parent chain, unlike JSONL.
+          // Keep the first anchor when replaying the same native receipt.
+          const saved = this.getMessageAnchor(sessionId, anchor.ompSessionId, session.chatId, previous.message_id);
+          this.recordMessageAnchor(sessionId, session.chatId, previous.message_id, {
+            ...anchor, parentEntryId: saved ? saved.parentEntryId : anchor.parentEntryId, kind:'collab-prompt', partIndex:0,
+          });
         }
         this.db.exec('COMMIT');
         return {

@@ -82,7 +82,10 @@ export function registerReplyReceiptRecovery(): void {
     const promptAnchor = app.store.getMessageAnchor(session.id, binding.sessionId, session.chatId, sent.id);
     assert.equal(promptAnchor?.kind, 'collab-prompt');
     assert.equal(promptAnchor?.entryId, prompt.id);
-    assert.equal(promptAnchor?.parentEntryId, prompt.parentId);
+    // Recovery uses the persisted parent; Collab projects out lifecycle records.
+    const persistedPrompt = (await readReplyHistory(source)).find(entry => entry.id === prompt.id);
+    assert.ok(persistedPrompt);
+    assert.equal(promptAnchor?.parentEntryId, persistedPrompt.parentId);
     const assistantAnchor = app.store.getMessageAnchor(session.id, binding.sessionId, session.chatId, reply.id);
     assert.equal(assistantAnchor?.kind, 'assistant');
     assert.equal(assistantAnchor?.entryId, assistantId);
