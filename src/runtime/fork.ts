@@ -125,9 +125,20 @@ export function createFork(deps: ForkDependencies): RuntimeFork {
         }
         if (target) {
           const selected = branch.find(entry => entry.id === target.entryId);
-          if (!selected || selected.parentId !== target.parentEntryId ||
+          let parent = selected?.parentId;
+          // Collab transcript frames omit native lifecycle records that get_tree retains.
+          // https://github.com/can1357/oh-my-pi/blob/main/packages/coding-agent/src/collab/host.ts
+          while (typeof parent === 'string' && parent !== target.parentEntryId) {
+            const entry = entries.get(parent);
+            if (entry?.type !== 'custom' ||
+                (entry.customType !== 'session_activation' && entry.customType !== 'session_exit')) break;
+            parent = entry.parentId;
+          }
+          if (!selected || parent !== target.parentEntryId ||
               (target.kind === 'assistant' ? !(selected.type === 'message' && record(selected.message) && selected.message.role === 'assistant')
-                : !(selected.type === 'custom_message' && selected.customType === 'collab-prompt'))) throw new Error('Fork anchor is not on the current active branch');
+                : !(selected.type === 'custom_message' && selected.customType === 'collab-prompt'))) {
+            throw new Error(`Fork anchor is not on the current active branch\nExpected ${target.kind} ${target.entryId} with parent ${target.parentEntryId}; active entry: ${selected ? `${selected.type} with parent ${selected.parentId}` : 'missing'}`);
+          }
           if (target.kind === 'collab-prompt') {
             const selectedPath = branch.slice(branch.indexOf(selected)).reverse();
             await privateFile(snapshot, titleSlot + [header, ...selectedPath].map(entry => JSON.stringify(entry)).join('\n') + '\n');
