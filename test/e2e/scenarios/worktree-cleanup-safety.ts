@@ -44,7 +44,7 @@ export function registerWorktreeCleanupSafety(getApp: () => CollaborationTest): 
   // Permanent: another stored session can still reference this directory without
   // a running host. Runtime-only process checks cannot protect that dormant peer
   // when a closed topic's administrator requests deletion.
-  it('cleanup confirmation refuses paths shared with another stored session', async () => {
+  it('cleanup force approval refuses paths shared with another stored session', async () => {
     const app = getApp();
     const { session, target } = await createCleanupWorktree(app);
     const retained = await evidence(app, session, target);
@@ -84,7 +84,7 @@ export function registerWorktreeCleanupSafety(getApp: () => CollaborationTest): 
     try {
       for (const protectedPath of [target.path, join(alias, 'absent', 'child')]) {
         app.setFolderOptions([relative(instance.defaultDir, protectedPath)]);
-        await assert.rejects(app.runtime.deleteWorktree({ ...session, status: 'closed' }, target, async () => {}), /protected path/);
+        await assert.rejects(app.runtime.deleteWorktree({ ...session, status: 'closed' }, target, async () => {}, true), /protected path/);
         await retained();
       }
     } finally {
@@ -114,7 +114,7 @@ export function registerWorktreeCleanupSafety(getApp: () => CollaborationTest): 
           await writeFile(replacementSentinel, 'retain replacement');
         }
         const replacement = await lstat(target.path);
-        await assert.rejects(app.runtime.deleteWorktree({ ...session, status: 'closed' }, target, async () => {}), /identity changed/);
+        await assert.rejects(app.runtime.deleteWorktree({ ...session, status: 'closed' }, target, async () => {}, true), /identity changed/);
         assert.equal((await lstat(target.path)).ino, replacement.ino);
         assert.equal(await readFile(join(displaced, 'cleanup-safety-sentinel'), 'utf8'), session.id);
         if (kind === 'directory') assert.equal(await readFile(replacementSentinel, 'utf8'), 'retain replacement');
@@ -144,14 +144,14 @@ export function registerWorktreeCleanupSafety(getApp: () => CollaborationTest): 
     const host = (await app.omp.listHosts()).find(host => host.sessionId === target.sessionId);
     assert.ok(host);
     try {
-      await assert.rejects(app.runtime.deleteWorktree({ ...session, status: 'closed' }, target, async () => {}), /host is busy/);
+      await assert.rejects(app.runtime.deleteWorktree({ ...session, status: 'closed' }, target, async () => {}, true), /host is busy/);
       // A fresh runtime has neither observed this turn nor retained its prompt lease.
       // It must consult native activity rather than interrupting the unknown turn.
       await app.pause();
       const unobserved = new OmpRuntime(app.config);
       try {
         await assert.rejects(
-          unobserved.deleteWorktree({ ...session, status: 'closed' }, target, async () => {}),
+          unobserved.deleteWorktree({ ...session, status: 'closed' }, target, async () => {}, true),
           /host has not stopped; worktree cleanup refused/,
         );
       } finally {

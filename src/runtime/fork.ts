@@ -2,7 +2,8 @@ import { randomUUID } from 'node:crypto';
 import { chmod, cp, lstat, mkdir, mkdtemp, readFile, readdir, realpath, rename, rm } from 'node:fs/promises';
 import path from 'node:path';
 import type { AppConfig, HostBinding, TopicSession } from '../../shared/contracts.js';
-import { type ForkTarget, type RegistryHost, type DurableBinding, type ManagedHost, type HostActivity } from './types.js';
+import { type RegistryHost, type DurableBinding, type ManagedHost, type HostActivity } from './types.js';
+import type { ForkTarget } from '../omp.js';
 import { privateFile, writeBinding, readHeader } from './files.js';
 import { record, errno } from './values.js';
 interface ForkDependencies {
@@ -125,20 +126,12 @@ export function createFork(deps: ForkDependencies): RuntimeFork {
         }
         if (target) {
           const selected = branch.find(entry => entry.id === target.entryId);
-          let parent = selected?.parentId;
-          // Collab transcript frames omit native lifecycle records that get_tree retains.
-          // https://github.com/can1357/oh-my-pi/blob/main/packages/coding-agent/src/collab/host.ts
-          while (typeof parent === 'string' && parent !== target.parentEntryId) {
-            const entry = entries.get(parent);
-            if (entry?.type !== 'custom' ||
-                (entry.customType !== 'session_activation' && entry.customType !== 'session_exit')) break;
-            parent = entry.parentId;
-          }
-          if (!selected || parent !== target.parentEntryId ||
+          // OMP's linkToWireAncestors rewrites wire parents, so only native
+          // active-branch ancestry can select the fork consistently.
+          // https://github.com/can1357/oh-my-pi/blob/main/packages/coding-agent/src/collab/host.ts#L153-L169
+          if (!selected ||
               (target.kind === 'assistant' ? !(selected.type === 'message' && record(selected.message) && selected.message.role === 'assistant')
-                : !(selected.type === 'custom_message' && selected.customType === 'collab-prompt'))) {
-            throw new Error(`Fork anchor is not on the current active branch\nExpected ${target.kind} ${target.entryId} with parent ${target.parentEntryId}; active entry: ${selected ? `${selected.type} with parent ${selected.parentId}` : 'missing'}`);
-          }
+                : !(selected.type === 'custom_message' && selected.customType === 'collab-prompt'))) throw new Error('Fork anchor is not on the current active branch');
           if (target.kind === 'collab-prompt') {
             const selectedPath = branch.slice(branch.indexOf(selected)).reverse();
             await privateFile(snapshot, titleSlot + [header, ...selectedPath].map(entry => JSON.stringify(entry)).join('\n') + '\n');

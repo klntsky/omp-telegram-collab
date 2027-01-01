@@ -1,4 +1,8 @@
 packages:
   - .
+
 onlyBuiltDependencies:
   - esbuild
+
+patchedDependencies:
+  '@mtcute/core@0.32.7': patches/@mtcute__core@0.32.7.patch

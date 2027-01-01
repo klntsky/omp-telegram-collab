@@ -4,6 +4,11 @@ settings:
   autoInstallPeers: true
   excludeLinksFromLockfile: false
 
+patchedDependencies:
+  '@mtcute/core@0.32.7':
+    hash: 26191f3b78add9563499fcf9ffae3287487c35fd46cf86d7d3af7697d0d6f4e5
+    path: patches/@mtcute__core@0.32.7.patch
+
 importers:
 
   .:
@@ -1232,7 +1237,7 @@ snapshots:
       '@lydell/node-pty-win32-arm64': 1.2.0-beta.18
       '@lydell/node-pty-win32-x64': 1.2.0-beta.18
 
-  '@mtcute/core@0.32.7':
+  '@mtcute/core@0.32.7(patch_hash=26191f3b78add9563499fcf9ffae3287487c35fd46cf86d7d3af7697d0d6f4e5)':
     dependencies:
       '@fuman/io': 0.0.23
       '@fuman/net': 0.0.23
@@ -1250,13 +1255,13 @@ snapshots:
 
   '@mtcute/html-parser@0.32.7':
     dependencies:
-      '@mtcute/core': 0.32.7
+      '@mtcute/core': 0.32.7(patch_hash=26191f3b78add9563499fcf9ffae3287487c35fd46cf86d7d3af7697d0d6f4e5)
       htmlparser2: 10.1.0
       long: 5.3.2
 
   '@mtcute/markdown-parser@0.32.7':
     dependencies:
-      '@mtcute/core': 0.32.7
+      '@mtcute/core': 0.32.7(patch_hash=26191f3b78add9563499fcf9ffae3287487c35fd46cf86d7d3af7697d0d6f4e5)
       long: 5.3.2
 
   '@mtcute/node@0.32.7(ws@8.22.0)':
@@ -1264,7 +1269,7 @@ snapshots:
       '@fuman/net': 0.0.23
       '@fuman/node': 0.0.23(ws@8.22.0)
       '@fuman/utils': 0.0.23
-      '@mtcute/core': 0.32.7
+      '@mtcute/core': 0.32.7(patch_hash=26191f3b78add9563499fcf9ffae3287487c35fd46cf86d7d3af7697d0d6f4e5)
       '@mtcute/html-parser': 0.32.7
       '@mtcute/markdown-parser': 0.32.7
       '@mtcute/wasm': 0.32.6

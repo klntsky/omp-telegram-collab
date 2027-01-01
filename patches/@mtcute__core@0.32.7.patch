@@ -1,0 +1,34 @@
+diff --git a/network/session-connection.cjs b/network/session-connection.cjs
+index 5e1a5583432749461dc6791ac090cc0cb03e16e7..194a1a845c406e45703559242c96e4112030973c 100644
+--- a/network/session-connection.cjs
++++ b/network/session-connection.cjs
+@@ -606,6 +606,12 @@ class SessionConnection extends persistentConnection.PersistentConnection {
+       this._session.initConnectionCalled = true;
+     }
+     rpc.done = true;
++    // Completed RPCs no longer need their deadline; retaining it keeps Node alive
++    // after client.destroy(), even though _cancelRpc returns immediately for done RPCs.
++    if (rpc.timeout) {
++      utils.timers.clearTimeout(rpc.timeout);
++      rpc.timeout = void 0;
++    }
+     this.log.verbose("<<< (%s:%l) %j", rpc.method, reqMsgId, result);
+     if (result._ === "mt_rpc_error") {
+       const res = result;
+diff --git a/network/session-connection.js b/network/session-connection.js
+index 191c174bca8240a6b8f224315762bf2309b71dc0..ac994e851786915780ff7f5905a956a14286fe70 100644
+--- a/network/session-connection.js
++++ b/network/session-connection.js
+@@ -599,6 +599,12 @@ class SessionConnection extends PersistentConnection {
+       this._session.initConnectionCalled = true;
+     }
+     rpc.done = true;
++    // Completed RPCs no longer need their deadline; retaining it keeps Node alive
++    // after client.destroy(), even though _cancelRpc returns immediately for done RPCs.
++    if (rpc.timeout) {
++      timers.clearTimeout(rpc.timeout);
++      rpc.timeout = void 0;
++    }
+     this.log.verbose("<<< (%s:%l) %j", rpc.method, reqMsgId, result);
+     if (result._ === "mt_rpc_error") {
+       const res = result;
