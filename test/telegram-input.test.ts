@@ -20,7 +20,7 @@ test('explicit commands take precedence over active and ended question replies',
     assert.deepEqual(classifyMessage(settings,normalizeMessage([settings]),ctx),{kind:'command',action:'settings',argument:''});
     const prompt = message({text:'/p Task',reply_to_message:reply});
     assert.deepEqual(classifyMessage(prompt,normalizeMessage([prompt]),ctx),{
-      kind:'session-prompt',content:{text:'> Question context\n\nTask',images:[]},
+      kind:'session-prompt',explicitPrompt:true,content:{text:'> Question context\n\nTask',images:[]},
     });
   }
 });
@@ -72,7 +72,7 @@ test('rich replies quote nested content without attaching the quoted images', ()
   ]}});
   const msg = message({text:'/p Continue',reply_to_message:reply});
   assert.deepEqual(classifyMessage(msg,normalizeMessage([msg]),context()),{
-    kind:'session-prompt',content:{text:'> Summary\n> \n> 1. Fix reference (https://example.com)\n> \n> Quoted image\n\nContinue',images:[]},
+    kind:'session-prompt',explicitPrompt:true,content:{text:'> Summary\n> \n> 1. Fix reference (https://example.com)\n> \n> Quoted image\n\nContinue',images:[]},
   });
 });
 

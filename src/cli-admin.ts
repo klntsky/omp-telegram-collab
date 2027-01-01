@@ -73,10 +73,10 @@ export function registerAdminCommands(program: Command, configPath: () => string
   program.command('remove <id>').description('Remove a project').action((id: string) => admin().remove(id));
   const chat = program.command('chat').description('Manage instance chat assignments');
   chat.command('list <id>').description('List an instance’s chat assignments').action((id: string) => { const service = admin(); service.show(service.load(), id); });
-  const addChat = chat.command('add <id>').description('Connect or update a forum chat assignment');
+  const addChat = chat.command('add <id>').description('Connect or update a chat assignment');
   const removeChat = chat.command('remove <id>').description('Disconnect a group');
   for (const command of [addChat, removeChat]) {
-    flag(command, '--chat <id>', 'Telegram forum chat ID');
+    flag(command, '--chat <id>', 'Telegram chat ID');
     flag(command, '--bot <id>', 'Configured bot ID');
   }
   policies(addChat);

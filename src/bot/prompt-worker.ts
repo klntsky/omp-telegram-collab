@@ -128,7 +128,7 @@ export class PromptWorker {
       if (preparation?.skills?.length) {
         const available = await this.deps.options.runtime.listSkills(session.instanceId, session);
         const missing = preparation.skills.filter(name => !available.some(skill => skill.name === name));
-        if (missing.length) throw new PromptPreparationRejectedError(`Skills are no longer available: ${missing.map(name => `/skill:${name}`).join(', ')}. Use /skills clear for explicit selections. Restore a missing topic-default skill, or create a new topic after changing the forum default.`);
+        if (missing.length) throw new PromptPreparationRejectedError(`Skills are no longer available: ${missing.map(name => `/skill:${name}`).join(', ')}. Use /skills clear for explicit selections. Restore a missing topic-default skill, or create a new topic after changing the chat default.`);
       }
       if (preparation?.automaticWorktree) {
         await this.deps.createTopicWorktree(session, authorize);

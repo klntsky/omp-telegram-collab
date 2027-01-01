@@ -137,7 +137,7 @@ export class PromptAdmission {
       if (!session && admin) {
         const available = await this.deps.options.runtime.listSkills(instanceId, session, undefined, cwd);
         const missing = mentionedSkills.filter(name => !available.some(skill => skill.name === name));
-        if (missing.length) throw new Error(`Skills are no longer available: ${missing.map(name => `/skill:${name}`).join(', ')}. Use /skills clear for explicit selections. Restore a missing topic-default skill, or create a new topic after changing the forum default.`);
+        if (missing.length) throw new Error(`Skills are no longer available: ${missing.map(name => `/skill:${name}`).join(', ')}. Use /skills clear for explicit selections. Restore a missing topic-default skill, or create a new topic after changing the chat default.`);
       }
       if (!session) content = {...content,text:`${mentionedSkills.map(name => `/skill:${name}`).join(' ')}\n\n${content.text}`};
     }

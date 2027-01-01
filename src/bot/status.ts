@@ -59,7 +59,7 @@ async showStatus(ctx: Context): Promise<void> {
     const destination = contextDestination(ctx);
     const assigned = findInstance(this.deps.config,this.deps.botId(),chatId);
     if (!assigned || !this.deps.store.isEnrolled(this.deps.botId(),chatId)) {
-      await replyTo(ctx,destination,`${await this.deps.ready(chatId) ? 'Forum permissions ready.' : 'Enable Topics in a supergroup and grant Manage Topics and Pin Messages.'} Run /setup as a current group owner or administrator to enroll an assigned group or request local assignment approval.`);
+      await replyTo(ctx,destination,`${await this.deps.ready(chatId) ? 'Chat permissions ready.' : 'Enable Topics in a supergroup and grant Manage Topics and Pin Messages.'} Run /setup as a current group owner or administrator to enroll an assigned group or request local assignment approval.`);
       return;
     }
     await this.deps.authorize(chatId,ctx.from!.id,true);
@@ -67,10 +67,10 @@ async showStatus(ctx: Context): Promise<void> {
     const failures: StatusFailure[] = [];
     const suspended = refreshTermination(this.deps.config);
     const lines = [`Bot: ${suspended ? 'online; service terminated' : 'ready'}`];
-    try { lines.push(`Forum: ${await this.deps.ready(chatId) ? 'ready' : 'permissions need attention'}`); }
+    try { lines.push(`Chat: ${await this.deps.ready(chatId) ? 'ready' : 'permissions need attention'}`); }
     catch (error) {
-      lines.push('Forum: unknown (permission lookup failed)');
-      failures.push({operation:'Forum permissions',at:Date.now(),error});
+      lines.push('Chat: unknown (permission lookup failed)');
+      failures.push({operation:'Chat permissions',at:Date.now(),error});
     }
     const stored = this.deps.store.getTopic({botId:this.deps.botId(),destination});
     const detached = destination.kind === 'topic' && this.deps.store.getTopicKind({botId:this.deps.botId(),chatId:destination.chatId,threadId:destination.threadId}) === 'detached';
