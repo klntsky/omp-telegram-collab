@@ -15,7 +15,7 @@ pnpm install --frozen-lockfile
 pnpm build
 ```
 
-Use a separate configuration, data directory, bot, and forum for local development. Follow the [consumer setup](README.md#setup), then run the source entry point:
+Use a separate configuration, data directory, bot, and chat for local development. Follow the [consumer setup](README.md#setup), then run the source entry point:
 
 ```sh
 pnpm dev --config /path/to/development/config.yaml
@@ -135,7 +135,7 @@ timeout 1800s pnpm test:e2e
 
 Set `OMP_EXECUTABLE` to choose another OMP executable.
 
-A checkout waits cancellably for at most 10 seconds per lease acquisition if configured bots or authorization resources are busy. A per-bot lock protects the selected bot across checkouts; a per-checkout lock prevents that checkout from acquiring multiple bots simultaneously. Each fixture creates its own forum and keeps working directories, databases, and OMP processes separate. Teardown stops application polling before returning the bot to the pool. Failed or unsettled polling retains the lock rather than granting the bot to another fixture. Process exit releases native locks automatically; bot tokens and user sessions remain saved.
+A checkout waits cancellably for at most 10 seconds per lease acquisition if configured bots or authorization resources are busy. A per-bot lock protects the selected bot across checkouts; a per-checkout lock prevents that checkout from acquiring multiple bots simultaneously. Each fixture creates its own chat and keeps working directories, databases, and OMP processes separate. Teardown stops application polling before returning the bot to the pool. Failed or unsettled polling retains the lock rather than granting the bot to another fixture. Process exit releases native locks automatically; bot tokens and user sessions remain saved.
 
 `test:e2e` is separate from the isolated `test` suite and runs first in `verify`. Missing credentials, provisioning failures, and timeouts fail acceptance rather than skipping tests. Inspect original Telegram diagnostics before rerunning; an ambiguous failure may already have created a remote resource. Never log or commit saved sessions or bot tokens.
 
@@ -149,7 +149,7 @@ timeout 300s pnpm test:one --test-name-pattern questions test/e2e/telegram.test.
 
 Selected workflows create their own prerequisite sessions. Workflows selected together run sequentially and share one Telegram and OMP fixture.
 
-Forum provisioning reconciles an already-created matching forum before retrying the explicit test-network rejection `500 CHAT_OCCUPY_LOC_FAILED`. Fixture RPCs also retry explicit `420 FLOOD_WAIT_X` rejections after the required delay, only when it fits the original request budget; longer waits fail with the original diagnostic and budget context. This follows [TDLib's delay and total-budget handling](https://github.com/tdlib/td/blob/master/td/telegram/net/NetQueryDelayer.cpp). Ambiguous transport failures are not replayed. These policies belong to the fixture; the application bot's production rate-limit handling is exercised independently.
+Chat provisioning reconciles an already-created matching chat before retrying the explicit test-network rejection `500 CHAT_OCCUPY_LOC_FAILED`. Fixture RPCs also retry explicit `420 FLOOD_WAIT_X` rejections after the required delay, only when it fits the original request budget; longer waits fail with the original diagnostic and budget context. This follows [TDLib's delay and total-budget handling](https://github.com/tdlib/td/blob/master/td/telegram/net/NetQueryDelayer.cpp). Ambiguous transport failures are not replayed. These policies belong to the fixture; the application bot's production rate-limit handling is exercised independently.
 
 ### Diagnose deadlines before retrying
 
@@ -157,7 +157,7 @@ The shared timeout policy lives in `scripts/lib/telegram-test-deadline.ts`. Tele
 
 Child deadlines cannot outlive their parent. Retry delays consume the same budget. Expectations recheck their state predicates even when no external notification arrives. Polling and routine logs do not extend deadlines. Inspect the active phase and its original diagnostic before retrying a failed workflow. A timeout without a Telegram error is not evidence of a server-side error.
 
-Cancellation stops fixture requests before forum rollback; worker transport shutdown follows rollback. Successful sequential fixtures reuse their authorization. A cancelled fixture retires its own authorization owner so later fixtures do not inherit a closed execution. Fixture-user release is attempted even when cleanup has already expired, without extending the budget. Late operation and cleanup failures retain their original diagnostics in the logs.
+Cancellation stops fixture requests before chat rollback; worker transport shutdown follows rollback. Successful sequential fixtures reuse their authorization. A cancelled fixture retires its own authorization owner so later fixtures do not inherit a closed execution. Fixture-user release is attempted even when cleanup has already expired, without extending the budget. Late operation and cleanup failures retain their original diagnostics in the logs.
 
 Check the failed phase, authorization lease, bot lease, and worker state before rerunning only the failed workflow. Do not unlink live locks or replay an ambiguous mutation. Reconcile remote state first. If the same phase times out again without new evidence, stop automated reruns and report the blocker. Missing credentials, contention, and expired deadlines remain acceptance failures.
 
@@ -171,7 +171,7 @@ Define scripted provider responses per named task, with the expected user prompt
 
 Managed interactive hosts enable OMP's `write` and `ask` tools. Headless RPC helpers enable `write` only because `ask` requires an interactive host. A declared `await-abort` provider step holds the SSE connection open until OMP cancels it; completion requires the connection to close without completing the stream. An `ECONNRESET` on that specific connection is retained in the trace as an expected cancellation diagnostic. Other transport errors still fail the workflow.
 
-The live suite reuses one authenticated user, forum, application, and OMP environment across ordered workflows. `sendAndWait` waits for the bot to finish handling the actual Telegram update. `restart` closes the previous service and runtime, reopens the database, and constructs replacement runtime and bot-service instances without provisioning another forum. Separate files still run with concurrency five; distinct credentials are required for parallel live fixtures.
+The live suite reuses one authenticated user, chat, application, and OMP environment across ordered workflows. `sendAndWait` waits for the bot to finish handling the actual Telegram update. `restart` closes the previous service and runtime, reopens the database, and constructs replacement runtime and bot-service instances without provisioning another chat. Separate files still run with concurrency five; distinct credentials are required for parallel live fixtures.
 
 `BotOptions.topicActivityEmojis` configures the running and finished topic emojis in code. Normal startup keeps ⚡ and 🏁. The live fixture selects two distinct emojis from the test server's `getForumTopicIconStickers` response and records the selection in the trace. It does not substitute Telegram API responses.
 

@@ -35,7 +35,7 @@ export async function inputCommandPresets(deps: InputCommandPresetsDependencies,
           await deps.replyPresetUsage(
             ctx,
             assigned.instance.id,
-            '\nUse this command in a session topic. Use /settings for forum defaults.',
+            '\nUse this command in a session topic. Use /settings for chat defaults.',
           );
           return true;
         }

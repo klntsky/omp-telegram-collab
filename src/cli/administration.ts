@@ -159,7 +159,7 @@ export class Administration {
       const bot = await this.selectBot(config, String(pending.botId));
       const {chat, me} = await this.verifyForum(bot, pending.chatId);
       await this.requesterAdmin(bot, pending.chatId, pending.userId);
-      this.print(`Verified bot @${String(me.username ?? bot.id)} (${bot.id})\nVerified forum ${String(chat.title ?? pending.chatId)} (${pending.chatId})\nVerified requester ${pending.userId}, current group administrator.`);
+      this.print(`Verified bot @${String(me.username ?? bot.id)} (${bot.id})\nVerified chat ${String(chat.title ?? pending.chatId)} (${pending.chatId})\nVerified requester ${pending.userId}, current group administrator.`);
       if (input !== undefined && instanceValue !== undefined) throw new Error('Choose --instance ID or --path PATH, not both.');
       let target = instanceValue ?? input;
       if (!target && this.interactive) {
@@ -181,7 +181,7 @@ export class Administration {
       const all_messages_are_prompts = specifiedMode ?? assignment?.all_messages_are_prompts ?? true;
       const users_can_propose_prompts = specifiedProposals ?? assignment?.users_can_propose_prompts ?? false;
       this.print(`Project directory where OMP will run: ${path}\nThe agent will have the service account's filesystem and credential access on the agent's computer.`);
-      if (!yes && !/^(y|yes)$/i.test((await this.ask(`Connect this forum to ${path}? [y/N] `)).trim())) { this.print('Approval cancelled; request preserved.'); return; }
+      if (!yes && !/^(y|yes)$/i.test((await this.ask(`Connect this chat to ${path}? [y/N] `)).trim())) { this.print('Approval cancelled; request preserved.'); return; }
       await this.verifyForum(bot, pending.chatId);
       await this.requesterAdmin(bot, pending.chatId, pending.userId);
       if (!store.getSetupRequest(code)) throw new Error('Setup request expired during approval. Ask the administrator to run /setup again.');
@@ -192,7 +192,7 @@ export class Administration {
         store.enrollGroup(bot.id, pending.chatId);
         store.consumeSetupRequest(code);
       });
-      await this.api(bot).sendMessage(pending.chatId, 'Setup approved. This forum is connected to OMP. Use /settings to choose prompt permissions and the session limit. Send /new <task> to start a coding session.');
+      await this.api(bot).sendMessage(pending.chatId, 'Setup approved. This chat is connected to OMP. Use /settings to choose prompt permissions and the session limit. Send /new <task> to start a coding session.');
       this.print(`Approved ${code}: ${path}`);
     } finally { store.close(); }
   }
@@ -262,8 +262,8 @@ export class Administration {
     if (interactive && !config.bots.length) await this.botAdd(new Map());
     const configOption = config.configPath === defaultConfigPath() ? '' : ` --config '${config.configPath.replaceAll("'", "'\\''")}'`;
     this.print(!interactive && !config.bots.length
-      ? `Run omp-telegram-collab${configOption} bot add, then omp-telegram-collab${configOption} start. Leave it running. In Telegram, add the bot to your forum and send /setup.`
-      : `Run omp-telegram-collab${configOption} start. Leave it running. In Telegram, add the bot to your forum and send /setup.`);
+      ? `Run omp-telegram-collab${configOption} bot add, then omp-telegram-collab${configOption} start. Leave it running. In Telegram, add the bot to your chat and send /setup.`
+      : `Run omp-telegram-collab${configOption} start. Leave it running. In Telegram, add the bot to your chat and send /setup.`);
   }
   async remove(input: string): Promise<void> {
     const config = this.load(); this.writable(config);

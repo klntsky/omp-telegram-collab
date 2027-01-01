@@ -14,7 +14,7 @@ import { logEvent } from './logging.js';
 export async function main(argv = process.argv.slice(2)): Promise<void> {
   const program = new Command()
     .name('omp-telegram-collab')
-    .description('Run local OMP coding sessions from Telegram forum topics.')
+    .description('Run local OMP coding sessions in Telegram chat topics.')
     .addHelpCommand(true)
     .option('--config <PATH>', 'Configuration file', (value: string, previous?: string) => {
       if (previous !== undefined) throw new InvalidArgumentError('Specify --config only once');
