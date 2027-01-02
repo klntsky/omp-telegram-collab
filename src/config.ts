@@ -39,7 +39,7 @@ const argumentSchema = literal.refine(value => {
   return !Object.hasOwn(forbiddenArgs, flag) && !flag.startsWith('--from-');
 });
 const configSchema = z.object({
-  version: z.literal(2).optional(),
+  version: z.literal(1).optional(),
   terminated: z.boolean().optional(),
   bots: z.array(z.object({
     id: positiveInteger,
@@ -94,16 +94,8 @@ function cleanupFailure(primary: ConfigError | undefined, error: unknown, diagno
   return Object.assign(result, { cleanupErrors: [...previous, error] });
 }
 
-function upgradeConfig(value: unknown): unknown {
-  if (typeof value !== 'object' || value === null || Array.isArray(value)) return value;
-  const document = value as Record<string, unknown>;
-  // Version 1 used one forum-wide default; inheriting that value preserves every folder's policy.
-  if (document.version === undefined || document.version === 1) return { ...document, version: 2 };
-  return value;
-}
-
 function validate(value: unknown, configPath: string): AppConfig {
-  const result = configSchema.safeParse(upgradeConfig(value));
+  const result = configSchema.safeParse(value);
   if (!result.success) {
     const keys = [...new Set(result.error.issues.map(issue => issue.path.join('.') || 'config'))];
     throw failure(configPath, keys, 'Invalid configuration fields; check types, paths, bot credentials, URLs, and runtime settings.');
@@ -254,7 +246,7 @@ export function writeConfig(config: AppConfig): void {
     const parentPath = realpathSync(dirname(path));
     temporary = join(dirname(path), `.${randomBytes(16).toString('hex')}.tmp`);
     fd = openSync(temporary, constants.O_CREAT | constants.O_EXCL | constants.O_WRONLY | constants.O_NOFOLLOW, 0o600);
-    writeFileSync(fd, stringify({ version: 2, ...document }), 'utf8');
+    writeFileSync(fd, stringify({ version: 1, ...document }), 'utf8');
     if (before.file) {
       const temp = fstatSync(fd);
       if (temp.uid !== before.file.uid || temp.gid !== before.file.gid) fchownSync(fd, before.file.uid, before.file.gid);

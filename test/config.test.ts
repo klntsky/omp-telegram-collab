@@ -143,13 +143,13 @@ test('YAML defaults forum boolean options independently and rejects nonboolean v
     }
   }
 });
-// Permanent configuration boundary: prior boolean tests do not cover version upgrades or normalized override round trips.
-test('worktree configuration upgrades preserve defaults and persist normalized overrides', async t => {
+// Permanent configuration boundary: boolean validation does not cover legacy defaults surviving a normalized override round trip.
+test('existing worktree configs preserve defaults and round-trip normalized overrides on version 1', async t => {
   const dir = await mkdtemp('/dev/shm/omp-worktree-config-');
   t.after(() => rm(dir, { recursive: true, force: true }));
   const path = join(dir, 'config.yaml');
   const { configPath: _, ...input } = validConfig(path, dir);
-  for (const version of [undefined, 1, 2]) {
+  for (const version of [undefined, 1]) {
     for (const enabled of [false, true]) {
       await writeFile(path, stringify({ ...input, version, instances: [{ id: 1, defaultDir: dir, chats: [{ botId, chatId, create_topic_worktrees: enabled, folder_options: ['./project/'] }] }] }));
       const before = await readFile(path, 'utf8');
@@ -158,8 +158,10 @@ test('worktree configuration upgrades preserve defaults and persist normalized o
       assert.equal(await readFile(path, 'utf8'), before);
       config.instances[0]!.chats[0]!.folder_worktree_overrides = { './project/': !enabled, '.': enabled };
       writeConfig(config);
-      assert.match(await readFile(path, 'utf8'), /version: 2/);
-      assert.deepEqual(readConfig(path).instances[0]!.chats[0]!.folder_worktree_overrides, { project: !enabled, '.': enabled });
+      assert.match(await readFile(path, 'utf8'), /^version: 1$/m);
+      const saved = readConfig(path).instances[0]!.chats[0]!;
+      assert.equal(saved.create_topic_worktrees, enabled);
+      assert.deepEqual(saved.folder_worktree_overrides, { project: !enabled, '.': enabled });
     }
   }
   for (const overrides of [{ project: 'true' }, { '/absolute': true }, { '': false }]) {
