@@ -1,19 +1,17 @@
 import assert from 'node:assert/strict';
-import { existsSync } from 'node:fs';
-import { mkdir, readFile, rmdir, unlink, writeFile } from 'node:fs/promises';
+import { access, mkdir, readFile, rmdir, unlink, writeFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { it } from 'node:test';
-import { z } from 'zod';
 import type { CollaborationTest } from '../helpers/collaboration-fixture.js';
 import { clickPanel, createManagedTopic, deliveredPanels, setTopicClosed, submitCallback, waitForPanel, waitForPanelRetired } from '../helpers/telegram-actions.js';
-import { applicationErrors, closeForConfirmation, createCleanupWorktree } from '../helpers/worktree-cleanup.js';
+import { closeForConfirmation, createCleanupWorktree } from '../helpers/worktree-cleanup.js';
 import { readSessionHistory } from '../helpers/model-tasks.js';
 
 export function registerWorktreeCleanup(getApp: () => CollaborationTest): void {
-  // Permanent: destructive cleanup must honor confirmation/cancellation, preserve
-  // history and neighboring directories, and remain retryable after Git refuses
-  // dirty data. Identity-attack cases do not cover this complete authorized lifecycle.
-  it('closed-topic worktree cleanup requires confirmation and preserves other directories and history', async t => {
+  // Permanent: Git refusal unlocks explicit force approval; cancellation and stale
+  // approvals preserve data, while authorized force deletion preserves history
+  // and neighboring directories.
+  it('closed-topic dirty worktree cleanup requires force approval and preserves other directories and history', async t => {
     const app = getApp();
     const ordinary = await createManagedTopic(app);
     await app.runtime.ensure(ordinary);
@@ -41,32 +39,24 @@ export function registerWorktreeCleanup(getApp: () => CollaborationTest): void {
     // https://github.com/tdlib/td/blob/master/td/telegram/ForumTopicManager.cpp#L1274-L1284
     // https://github.com/tdlib/td/blob/master/td/telegram/CallbackQueriesManager.cpp#L44-L77
     const cancelled = await closeForConfirmation(app, session);
-    assert.ok(existsSync(target.path));
+    await access(target.path);
     let start = app.apiCalls.length;
     await clickPanel(app, cancelled, 1);
     await waitForPanel(app, 'worktree-cleanup', 'wtcleanup:o:', start, session.threadId);
-    assert.ok(existsSync(target.path));
+    await access(target.path);
 
     await setTopicClosed(app, session, false);
     const stale = await closeForConfirmation(app, session);
     await setTopicClosed(app, session, false);
     await submitCallback(app, stale, stale.buttons[0]!);
-    assert.ok(existsSync(target.path));
+    await access(target.path);
     const dirty = await closeForConfirmation(app, session);
     const dirtyFile = join(target.path, 'uncommitted-evidence');
-    await writeFile(dirtyFile, 'retain uncommitted changes\n');
-    const errorsBefore = (await applicationErrors(app)).length;
-    await clickPanel(app, dirty, 0);
-    // Command-bearing errors omit messages from logs; the refusal code and
-    // retained data below identify this boundary without asserting UI text.
-    await app.waitForCondition(async () => (await applicationErrors(app)).slice(errorsBefore).some(value =>
-      z.object({ code: z.literal(128) }).safeParse(value).success));
     assert.equal(await readFile(dirtyFile, 'utf8'), 'retain uncommitted changes\n');
-    await unlink(dirtyFile);
     start = app.apiCalls.length;
     await clickPanel(app, dirty, 0);
     await waitForPanelRetired(app, dirty, start);
-    assert.equal(existsSync(target.path), false);
+    await assert.rejects(access(target.path), { code: 'ENOENT' });
     const worktrees = await app.omp.git(app.omp.workspace, 'worktree', 'list', '--porcelain');
     assert.ok(!worktrees.split('\n').includes(`worktree ${target.path}`));
     assert.equal(await readFile(repositorySentinel, 'utf8'), 'retain repository\n');

@@ -99,7 +99,7 @@ export function createSettings(deps: SettingsDependencies): RuntimeSettings {
 
   async function presetLaunch(session: TopicSession): Promise<{ overlay: Record<string, unknown>; args: string[]; preset?: string }> {
     const assigned = findInstance(deps.config, session.botId, session.chatId);
-    if (assigned && assigned.instance.id !== session.instanceId) throw new Error('Managed session forum assignment changed');
+    if (assigned && assigned.instance.id !== session.instanceId) throw new Error('Managed session chat assignment changed');
     const name = assigned?.instance.chats.find(chat => chat.botId === session.botId && chat.chatId === session.chatId)?.default_model_preset;
     if (name === undefined) return { overlay: {}, args: deps.config.omp.args };
     const presets = await nativeSetting(session.cwd, 'modelPresets');

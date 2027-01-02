@@ -56,7 +56,7 @@ export default async function hostLifecycle(pi) {
       };
       try {
         if (settingsError) throw settingsError;
-        if (!settings) throw new Error('OMP host scoped settings are unavailable for the forum default model preset');
+        if (!settings) throw new Error('OMP host scoped settings are unavailable for the chat default model preset');
         const [presets, resolver, modelSettings, sessionSettings] = await Promise.all([
           import('@oh-my-pi/pi-coding-agent/config/model-presets'),
           import('@oh-my-pi/pi-coding-agent/config/model-resolver'),

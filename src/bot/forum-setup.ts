@@ -32,7 +32,7 @@ export class ForumSetup {
     const assigned = findInstance(this.dependencies.options.config, this.dependencies.id, ctx.chat.id);
     if (!assigned) {
       if (!(await this.dependencies.currentAdmin(ctx))) {
-        const text = 'Only a current group administrator can request setup for an unassigned forum.';
+        const text = 'Only a current group administrator can request setup for an unassigned chat.';
         if (ctx.callbackQuery) await ctx.answerCallbackQuery(text);
         else await replyTo(ctx, contextDestination(ctx), text);
         return;

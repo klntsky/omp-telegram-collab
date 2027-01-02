@@ -119,7 +119,7 @@ export class SettingsPanels {
         // https://github.com/tdlib/td/blob/master/td/telegram/ReplyMarkup.cpp
         await this.deps.api.editMessageReplyMarkup(panel.chatId,panel.messageId,{reply_markup:{inline_keyboard:[]}});
         const prompt = await replyTo(ctx,panel.destination,
-          action.input === 'append' ? 'Reply to this message with paths relative to the forum instance, one per line, to add folders.' : 'Reply to this message with paths relative to the forum instance, one per line, to replace all folders.',
+          action.input === 'append' ? 'Reply to this message with paths relative to the chat instance, one per line, to add folders.' : 'Reply to this message with paths relative to the chat instance, one per line, to replace all folders.',
           {reply_markup:{force_reply:true,inline_keyboard:[[{text:'Cancel',callback_data:`settings:${panel.token}:${panel.revision}:0`}]]}});
         // Keep former folder-entry replies inactive without claiming replies
         // to ordinary settings messages that never accepted folder input.
@@ -150,7 +150,7 @@ export class SettingsPanels {
     );
     if (action.kind === 'close') {
       const changes = [...panel.changes.values()].map(
-        ({ label, before, after }) => `${label}: ${before.slice(0, 200)} → ${after.slice(0, 200)}`,
+        ({ label, before, after }) => `${label}: ${before} → ${after}`,
       );
       const summary = changes.length
         ? `Settings closed.\n\nSaved changes\n${changes.join('\n')}`

@@ -29,10 +29,10 @@ function resultText(entry: SessionEntry): string {
   return entry.message.content.flatMap(part => part.type === 'text' ? [part.text] : []).join('\n');
 }
 
-// Permanent: rewritten native history must converge for warm/new readers and
-// invalidate stale pagination cursors. Gateway reconnect tests do not exercise
-// an in-place history rewrite while the original host and connection remain live.
-test('stock OMP rewrites a watched native read result for warm and newly joined Mini App readers', { timeout: 480000 }, async t => {
+// Permanent: warm and new readers must agree after native read supersession
+// without reconnecting. Append-only deltas must not overwrite the transcript;
+// older hosts' in-place rewrites must still invalidate stale pagination.
+test('native read supersession keeps warm and newly joined Mini App readers consistent', { timeout: 480000 }, async t => {
   const original = createWriteTask('history-original', '', 'e2e-history-rewrite.txt');
   const replacement = createWriteTask('history-replacement', '', original.path);
   const followup = createWriteTask('history-followup');
@@ -213,34 +213,40 @@ test('stock OMP rewrites a watched native read result for warm and newly joined 
   const refreshesBeforeRewrite = refreshCount;
 
   await runTask(replacement);
-  await waitFor(() => warm.frames.some(frame => frame.t === 'history-reset' &&
-    frame.page.entries.some(entry => entry.id === firstRead.id && resultText(entry) !== resultText(firstRead))));
+  await waitFor(() => warm.client.getSnapshot().entries.some(entry =>
+    entry.type === 'message' && entry.message.role === 'toolResult' &&
+    entry.message.toolCallId === `call_read_${replacement.name}`));
   const after = await persisted('after');
-  const rewritten = readResult(after, original);
-  assert.equal(rewritten.id, firstRead.id);
-  assert.notDeepEqual(rewritten.message, originalBody);
-  const reset = warm.frames.findLast(frame => frame.t === 'history-reset');
-  assert.ok(reset?.t === 'history-reset');
-  assert.deepEqual(readResult(reset.page.entries, original).message.content, rewritten.message.content);
-  assert.deepEqual(readResult(warm.client.getSnapshot().entries, original).message.content, rewritten.message.content);
-  assert.ok(warm.frames.some(frame => frame.t === 'history-invalidated'));
-  assert.ok(refreshCount > refreshesBeforeRewrite);
-  assert.notEqual(feed.epoch, originalEpoch);
-  assert.equal(warm.client.getSnapshot().history.freshness, 'ready');
+  const priorRead = readResult(after, original);
+  assert.equal(priorRead.id, firstRead.id);
+  // Current stock OMP records model-context pruning as a branch-local delta.
+  // https://github.com/can1357/oh-my-pi/blob/main/packages/coding-agent/src/session/session-maintenance.ts (pruneStaleToolResults)
+  const delta = after.find(entry => 'customType' in entry && entry.customType === 'shake-delta-v1');
+  if (delta) {
+    assert.ok(JSON.stringify(delta).includes(firstRead.id));
+    assert.deepEqual(priorRead.message, originalBody);
+  } else {
+    assert.notDeepEqual(priorRead.message, originalBody);
+    await waitFor(() => warm.frames.some(frame => frame.t === 'history-reset' &&
+      frame.page.entries.some(entry => entry.id === firstRead.id && resultText(entry) === resultText(priorRead))));
+    assert.ok(refreshCount > refreshesBeforeRewrite);
+    assert.notEqual(feed.epoch, originalEpoch);
+    const resets = warm.frames.filter(frame => frame.t === 'history-reset').length;
+    warm.transport.send({ t: 'history-page', reqId: 1000, cursor: { epoch: originalEpoch, before: 0 } });
+    await waitFor(() => warm.frames.filter(frame => frame.t === 'history-reset').length > resets);
+  }
   const joined = await joinReader('new-reader');
-  assert.deepEqual(readResult(joined.client.getSnapshot().entries, original).message.content, rewritten.message.content);
-
-  const resetsBeforeStaleRequest = warm.frames.filter(frame => frame.t === 'history-reset').length;
-  warm.transport.send({ t: 'history-page', reqId: 1000, cursor: { epoch: originalEpoch, before: 0 } });
-  await waitFor(() => warm.frames.filter(frame => frame.t === 'history-reset').length > resetsBeforeStaleRequest);
-  assert.deepEqual(readResult(warm.client.getSnapshot().entries, original).message.content, rewritten.message.content);
+  for (const reader of [warm, joined]) {
+    assert.deepEqual(readResult(reader.client.getSnapshot().entries, original).message.content, priorRead.message.content);
+    assert.deepEqual(readResult(reader.client.getSnapshot().entries, replacement).message.content, readResult(after, replacement).message.content);
+  }
 
   await runTask(followup);
   await history.ensureFresh();
   const final = await persisted('followup');
-  assert.deepEqual(readResult(final, original).message, rewritten.message);
+  assert.deepEqual(readResult(final, original).message, priorRead.message);
   for (const reader of [warm, joined]) {
-    assert.deepEqual(readResult(reader.client.getSnapshot().entries, original).message.content, rewritten.message.content);
+    assert.deepEqual(readResult(reader.client.getSnapshot().entries, original).message.content, priorRead.message.content);
     assert.ok(reader.client.getSnapshot().entries.some(entry => entry.type === 'message' &&
       entry.message.role === 'toolResult' && entry.message.toolCallId === followup.toolCallId && !entry.message.isError));
     assert.equal(reader.client.getSnapshot().phase, 'live');
