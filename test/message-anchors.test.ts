@@ -39,6 +39,7 @@ test('message anchors preserve receipt aliases and exact native identity across 
       ALTER TABLE replies ADD COLUMN parent_entry_id TEXT;
       UPDATE message_anchors SET parent_entry_id='wire-parent';
       UPDATE replies SET parent_entry_id='wire-parent';
+      ALTER TABLE sessions DROP COLUMN worktree_policy_cwd;
       PRAGMA user_version=12`);
     store.advanceSessionGeneration(session.id);
     store.close();
@@ -194,6 +195,7 @@ test('anchor identity migration rolls back atomically and preserves pending deli
       UPDATE message_anchors SET parent_entry_id='wire-parent';
       UPDATE replies SET parent_entry_id='wire-parent';
       CREATE VIEW upgrade_dependency AS SELECT parent_entry_id FROM replies;
+      ALTER TABLE sessions DROP COLUMN worktree_policy_cwd;
       PRAGMA user_version=12`);
     assert.throws(() => initializeDatabase(store.db), /parent_entry_id/);
     assert.equal(store.db.prepare('PRAGMA user_version').get()?.user_version, 12);
@@ -203,7 +205,7 @@ test('anchor identity migration rolls back atomically and preserves pending deli
     assert.deepEqual(store.replies.pending(session.id), pending);
     store.db.exec('DROP VIEW upgrade_dependency');
     initializeDatabase(store.db);
-    assert.equal(store.db.prepare('PRAGMA user_version').get()?.user_version, 13);
+    assert.equal(store.db.prepare('PRAGMA user_version').get()?.user_version, 14);
     assert.deepEqual(store.getMessageAnchor(session.id, 'omp', topic.chatId, 100), anchor);
     assert.deepEqual(store.replies.pending(session.id), pending);
     store.recordMessageAnchor(session.id, topic.chatId, 100, anchor);

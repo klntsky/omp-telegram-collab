@@ -55,6 +55,7 @@ const configSchema = z.object({
       all_messages_are_prompts: z.boolean().default(true),
       users_can_propose_prompts: z.boolean().default(false),
       create_topic_worktrees: z.boolean().default(false),
+      folder_worktree_overrides: z.record(relativeFolderPath, z.boolean()).optional(),
       folder_options: z.array(relativeFolderPath).default([]).transform(paths => [...new Set(paths)]),
       typing_indicators: z.enum(['disabled', 'streaming', 'inference']).default('disabled'),
       default_model_preset: z.string().regex(/^[A-Za-z][\w-]*$/).optional(),
@@ -138,7 +139,7 @@ export function canonicalPath(input: string): string {
     const path = realpathSync(resolve(input));
     if (!statSync(path).isDirectory()) throw new Error(`Not a directory: ${path}`);
     return path;
-  } catch (error) { throw new ConfigError(['path'], `Choose an existing accessible directory. ${error instanceof Error ? error.message : String(error)}`); }
+  } catch (error) { throw Object.assign(new ConfigError(['path'], `Choose an existing accessible directory. ${error instanceof Error ? error.message : String(error)}`), { cause: error }); }
 }
 
 export function emptyConfig(configPath: string): AppConfig {
